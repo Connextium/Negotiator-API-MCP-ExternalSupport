@@ -13,6 +13,14 @@ npm start
 
 For external access, run this as a persistent Node.js process behind HTTPS and set `PUBLIC_BASE_URL` to the HTTPS origin. The process also delivers pending webhooks.
 
+## Run on Vercel
+
+The Vercel Express entry point is `index.js`. Set the server variables from `.env.dev` in the Vercel project. Use the hosted HTTPS origin for `PUBLIC_BASE_URL` and the contents of the PostgreSQL CA certificate for `DATABASE_CA_PEM`. The Vercel runtime manages the listening port. Keep the database URL, Storage key, and application secrets in Vercel's encrypted environment settings. To create an integration credential using the same development database, run `node --env-file=.env.dev scripts/create-client.js <org-id> <buyer|supplier>`.
+
+The deployment attempts webhook delivery after Quick writes back a result and when its bridge polls again. Vercel's daily cron drains due retries during gaps in bridge traffic. Set `CRON_SECRET` to an independent random secret to authenticate that request. [Vercel Cron Job limits](https://vercel.com/docs/schedules/cron-jobs/usage-and-pricing)
+
+Quick result write-backs to either Vercel-hosted bridge endpoint must fit within Vercel's 4.5 MB limit, including the base64-encoded documents. [Vercel Functions limits](https://vercel.com/docs/functions/limitations)
+
 ## REST and MCP clients
 
 Issue one credential for each buyer or supplier integration. The command prints its secret once. Pass it to the partner through a secure channel.
@@ -40,7 +48,30 @@ Send the returned token as `Authorization: Bearer <token>` on `/v1/requisitions`
 
 ## Quick bridge
 
-The Quick account owner configures a published agent and routine using the [bridge connector definition](integration/quick-bridge.openapi.json). Replace its example server origin with the hosted API origin before importing. Configure its header key as `Authorization` with the value `Bearer <QUICK_BRIDGE_TOKEN>` in the connector's authentication settings. Give the routine access to this connector and the published **Buyer–supplier negotiation with draft agreement** flow (`dcb4fb12-92ce-46fb-861f-552b68881560`). AWS documents a 15-minute minimum for native scheduled routines. The 1–2 minute cadence in the implementation plan requires a runner or trigger that supports it. [AWS Quick routines](https://docs.aws.amazon.com/quick/latest/userguide/working-with-routines.html)
+Give the Quick routine access to the published **Buyer–supplier negotiation with draft agreement** flow (`dcb4fb12-92ce-46fb-861f-552b68881560`) and one of the bridge connectors below. AWS documents a 15-minute minimum for native scheduled routines. The 1–2 minute cadence in the implementation plan requires a runner or trigger that supports it. [AWS Quick routines](https://docs.aws.amazon.com/quick/latest/userguide/working-with-routines.html)
+
+### MCP connector
+
+In Quick, open **Customize → Connectors → Create → Cloud connector → Model Context Protocol (MCP)**. Choose **Service authentication (Service-to-Service)** and set the following values. Quick discovers the `bridge` scope from the endpoint's metadata. [AWS Quick MCP integration](https://docs.aws.amazon.com/quick/latest/userguide/mcp-integration.html)
+
+| Setting | Value |
+| --- | --- |
+| MCP server endpoint | `https://negotiator-api-support.vercel.app/internal/mcp` |
+| Token URL | `https://negotiator-api-support.vercel.app/internal/oauth2/token` |
+| Client ID | `negotiation-bridge` |
+| Client secret | The configured `QUICK_BRIDGE_TOKEN` |
+
+The [internal MCP tool definitions](Specs/mcp_bridge_tool_definitions_001.json) describe the arguments and responses.
+
+1. Call `get_pending_negotiations` to claim up to `limit` queued items. The default is 10 and the maximum is 50. Retain each `requisition_id` and `claim_token` and pass the remaining item fields to the published flow. A response with `count: 0` ends the routine run.
+2. Run the flow once for each claim. While its workspace is available, read or export the three generated Word documents. Send their base64-encoded contents in `documents`, together with `requisition_id`, `claim_token`, `run_status: "success"`, `outcome`, and `rounds_used`, to `submit_negotiation_result`. The optional workspace paths are metadata. The document bytes are required to persist the files. [AWS Quick flow outputs](https://docs.aws.amazon.com/quick/latest/userguide/downloading-output-quick-flows.html)
+3. When the flow reports failure, call the same tool with `requisition_id`, `claim_token`, `run_status: "failed"`, and the error text when available. The API acknowledges the report and keeps the claim in `NEGOTIATING` for operator reconciliation. The diagnostic is recorded in the private `negotiation_failures` table. Retry a failed write-back with the same claim and payload.
+
+Apply both Supabase migrations before using the bridge tools.
+
+### REST connector
+
+The [OpenAPI bridge connector definition](integration/quick-bridge.openapi.json) is available for Quick integrations that use REST. Replace its example server origin with the hosted API origin before importing. Configure its header key as `Authorization` with the value `Bearer <QUICK_BRIDGE_TOKEN>` in the connector's authentication settings.
 
 1. Poll `GET /internal/pending-negotiations`. It claims one queued requisition by default, or up to ten with `?limit=10`, and returns `negotiations`. Each entry contains `requisition_id`, `claim_token`, and the flow’s `inputs`. Use the bridge credential on both internal endpoints.
 2. Run the published flow once for each claim, passing `inputs` unchanged. Keep the claim token with the run output. Export the three `.docx` files before the flow workspace expires. Keep mandates, tokens, and private documents out of routine summaries.
@@ -80,7 +111,7 @@ Decode the hex signing key to bytes. Verify HMAC-SHA256 over the exact UTF-8 req
 
 ## Test
 
-Use an isolated PostgreSQL database with the migration applied. The integration test starts the HTTP service, uses the MCP SDK, submits a simulated Quick completion, and uses in-memory document storage.
+Use an isolated PostgreSQL database with both migrations applied. The integration test starts the HTTP service, exercises the public and internal MCP tools, submits a simulated Quick completion, and uses in-memory document storage.
 
 ```sh
 TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:54322/postgres npm test

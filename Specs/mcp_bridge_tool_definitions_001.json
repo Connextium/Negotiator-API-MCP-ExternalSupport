@@ -1,0 +1,141 @@
+{
+  "mcp_server": "negotiation-bridge-internal",
+  "endpoint": "/internal/mcp",
+  "transport": "streamable-http",
+  "description": "Internal tool set for the Quick bridge routine. Configure the remote MCP connector with service OAuth. The routine claims queued negotiations for the published flow 'Buyer–supplier negotiation with draft agreement' (dcb4fb12-92ce-46fb-861f-552b68881560) and reports the results. Partner integrations use the four tools at /mcp.",
+  "tools": [
+    {
+      "name": "get_pending_negotiations",
+      "description": "Claim queued requisitions that have both mandates recorded. Set the returned requisition_id and claim_token aside for write-back. Pass the remaining fields as inputs to run_flow_tool for the published negotiation flow.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "description": "Maximum number of pending negotiations to return in one call. Keeps a single routine run bounded if a backlog builds up.",
+            "default": 10,
+            "minimum": 1,
+            "maximum": 50
+          }
+        },
+        "required": []
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "pending": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "requisition_id": {
+                  "type": "string",
+                  "description": "This API layer's own id for the requisition; must be echoed back unchanged in the matching submit_negotiation_result call."
+                },
+                "claim_token": {
+                  "type": "string",
+                  "format": "uuid",
+                  "description": "Pass this claim token unchanged to submit_negotiation_result."
+                },
+                "buyer_mandate": { "type": "string" },
+                "supplier_mandate": { "type": "string" },
+                "supplier_opening_quote": { "type": "string" },
+                "buyer_name": { "type": "string" },
+                "supplier_name": { "type": "string" },
+                "max_rounds": { "type": "integer" },
+                "part_number": { "type": "string", "nullable": true },
+                "item_specification": { "type": "string", "nullable": true },
+                "buyer_signatory": { "type": "string", "nullable": true },
+                "supplier_signatory": { "type": "string", "nullable": true },
+                "agreement_start_date": { "type": "string", "format": "date", "nullable": true },
+                "unit_weight_lb": { "type": "number", "nullable": true }
+              },
+              "required": ["requisition_id", "claim_token", "buyer_mandate", "supplier_mandate", "supplier_opening_quote", "buyer_name", "supplier_name", "max_rounds"]
+            }
+          },
+          "count": {
+            "type": "integer",
+            "description": "Number of items in pending. 0 is a normal, expected result — the routine simply does nothing that run."
+          }
+        },
+        "required": ["pending", "count"]
+      }
+    },
+    {
+      "name": "submit_negotiation_result",
+      "description": "Report the outcome of a claimed Quick run after run_flow_tool returns success or failure. On success, send the generated Word document contents before Quick releases the run workspace. On failure, report the flow error for operator review.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "requisition_id": {
+            "type": "string",
+            "description": "The same id this item was returned under from get_pending_negotiations. Required so this API layer can match the result to the right record."
+          },
+          "claim_token": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The claim token returned with the requisition."
+          },
+          "run_status": {
+            "type": "string",
+            "enum": ["success", "failed"],
+            "description": "The status field from the run_flow_tool result for this item's call."
+          },
+          "outcome": {
+            "type": "string",
+            "enum": ["PRELIMINARY_AGREEMENT", "ESCALATION_REQUIRED"],
+            "nullable": true,
+            "description": "Required for success. Use the flow's outputs.outcome."
+          },
+          "rounds_used": {
+            "type": "integer",
+            "nullable": true,
+            "minimum": 0,
+            "maximum": 10,
+            "description": "Required for success and limited to the requisition's max_rounds."
+          },
+          "final_terms": { "type": "string", "nullable": true },
+          "escalation_reason": { "type": "string", "nullable": true },
+          "documents": {
+            "type": "object",
+            "nullable": true,
+            "description": "Required for success. Include the base64-encoded bytes of all three generated .docx files.",
+            "properties": {
+              "buyer_brief": { "type": "string" },
+              "supplier_brief": { "type": "string" },
+              "draft_agreement": { "type": "string" }
+            },
+            "required": ["buyer_brief", "supplier_brief", "draft_agreement"]
+          },
+          "buyer_brief_path": {
+            "type": "string",
+            "nullable": true,
+            "description": "Optional Quick workspace path metadata. Supply the file bytes in documents.buyer_brief."
+          },
+          "supplier_brief_path": { "type": "string", "nullable": true },
+          "draft_agreement_path": { "type": "string", "nullable": true },
+          "error": {
+            "type": "string",
+            "nullable": true,
+            "description": "The Quick run error when run_status is failed. The error is recorded for operator review."
+          }
+        },
+        "required": ["requisition_id", "claim_token", "run_status"]
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "acknowledged": {
+            "type": "boolean",
+            "description": "True once the result is durably recorded against requisition_id. The routine should not retry a write that returns true, even if a later step in the same routine run fails."
+          },
+          "requisition_status": {
+            "type": "string",
+            "description": "The requisition's current status. A first successful write advances it to AWAITING_HUMAN_REVIEW. A failed run stays NEGOTIATING for operator reconciliation."
+          }
+        },
+        "required": ["acknowledged", "requisition_status"]
+      }
+    }
+  ]
+}

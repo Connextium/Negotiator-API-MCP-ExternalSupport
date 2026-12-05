@@ -1,14 +1,15 @@
 import { readFileSync } from 'node:fs';
 import pg from 'pg';
 
-export function createPool({ databaseUrl, databaseCaFile }) {
-  const config = { connectionString: databaseUrl, connectionTimeoutMillis: 10_000 };
-  if (databaseCaFile) {
+export function createPool({ databaseUrl, databaseCaFile, databaseCaPem, poolSize }) {
+  const config = { connectionString: databaseUrl, connectionTimeoutMillis: 10_000, max: poolSize };
+  const ca = databaseCaPem || (databaseCaFile && readFileSync(databaseCaFile, 'utf8'));
+  if (ca) {
     const url = new URL(databaseUrl);
     // Connection string SSL settings otherwise override pg's explicit CA.
     url.searchParams.delete('sslmode');
     config.connectionString = url.href;
-    config.ssl = { ca: readFileSync(databaseCaFile, 'utf8'), rejectUnauthorized: true };
+    config.ssl = { ca, rejectUnauthorized: true };
   }
   const pool = new pg.Pool(config);
   pool.on('error', (error) => console.error('Idle database connection failed', { code: error.code }));

@@ -154,25 +154,38 @@ async function recordDelivery(pool, event, delivered) {
   `, [event.id, event.lease_token, attempts, delivered, !delivered && attempts >= MAX_ATTEMPTS, backoffSeconds]);
 }
 
+export async function drainWebhookOutbox({
+  pool, webhookSecret, deliver = sendWebhook, limit = 10, signal,
+}) {
+  let attempted = 0;
+  while (!signal?.aborted && attempted < limit) {
+    const event = await claimEvent(pool);
+    if (!event) break;
+    const key = Buffer.from(deriveWebhookSigningKey(webhookSecret, event.buyer_org_id), "hex");
+    let delivered = false;
+    try {
+      await deliver(event, key);
+      delivered = true;
+    } catch {
+      // Keep a failed delivery in the outbox until its next scheduled attempt.
+    }
+    await recordDelivery(pool, event, delivered);
+    attempted += 1;
+  }
+  return attempted;
+}
+
 export function startWebhookWorker({
   pool, webhookSecret, deliver = sendWebhook, pollIntervalMs = 2_000,
 }) {
-  let stopped = false;
+  const controller = new AbortController();
   let running;
 
-  async function drain() {
-    while (!stopped) {
-      const event = await claimEvent(pool);
-      if (!event) return;
-      const key = Buffer.from(deriveWebhookSigningKey(webhookSecret, event.buyer_org_id), "hex");
-      const delivered = await deliver(event, key).then(() => true, () => false);
-      await recordDelivery(pool, event, delivered);
-    }
-  }
-
   function tick() {
-    if (!stopped && !running) {
-      running = drain()
+    if (!controller.signal.aborted && !running) {
+      running = drainWebhookOutbox({
+        pool, webhookSecret, deliver, limit: Infinity, signal: controller.signal,
+      })
         .catch(() => console.error("Could not process the webhook outbox"))
         .finally(() => { running = undefined; });
     }
@@ -183,7 +196,7 @@ export function startWebhookWorker({
   tick();
 
   return async () => {
-    stopped = true;
+    controller.abort();
     clearInterval(timer);
     await running;
   };

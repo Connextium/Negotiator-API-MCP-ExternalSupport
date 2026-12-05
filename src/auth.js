@@ -24,7 +24,7 @@ function formDecode(value) {
   return decodeURIComponent(value.replaceAll('+', ' '));
 }
 
-function clientCredentials(req) {
+export function clientCredentials(req) {
   const header = req.get('Authorization');
   const body = req.body ?? {};
   if (!header) {
@@ -125,12 +125,10 @@ export function createAuth({ pool, oauthTokenSecret }) {
   return { tokenRouter, authenticate };
 }
 
-export function requireScope(scope) {
-  return (req, res, next) => {
-    if (req.party.scope !== scope) {
-      res.set('WWW-Authenticate', `Bearer error="insufficient_scope", scope="${scope}"`);
-      throw new HttpError(403, 'forbidden', `This operation requires the ${scope} scope.`);
-    }
-    next();
-  };
+export function requireScope(party, scope) {
+  if (party.scope !== scope) {
+    throw new HttpError(403, 'forbidden', `This operation requires the ${scope} scope.`, {
+      'WWW-Authenticate': `Bearer error="insufficient_scope", scope="${scope}"`,
+    });
+  }
 }

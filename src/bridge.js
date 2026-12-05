@@ -31,7 +31,7 @@ function badRequest(message) {
   return new HttpError(400, "invalid_request", message);
 }
 
-function requireBridgeToken(expectedToken) {
+export function requireBridgeToken(expectedToken) {
   const expected = digest(expectedToken);
   return (req, res, next) => {
     const token = /^Bearer ([^\s]+)$/i.exec(req.get("authorization") ?? "")?.[1];
@@ -65,16 +65,21 @@ function readDocument(value, field) {
   return bytes;
 }
 
-function readCompletion(body) {
-  const {
-    requisition_id, claim_token, outcome, rounds_used,
-    final_terms = null, escalation_reason = null, documents,
-  } = body ?? {};
-
+function readClaim(body) {
+  const { requisition_id, claim_token } = body ?? {};
   if (typeof requisition_id !== "string" || !requisition_id || requisition_id.includes("\0") ||
       typeof claim_token !== "string" || !CLAIM_UUID.test(claim_token)) {
     throw badRequest("A requisition_id and UUID claim_token are required");
   }
+  return { requisition_id, claim_token: claim_token.toLowerCase() };
+}
+
+function readCompletion(body) {
+  const claim = readClaim(body);
+  const {
+    outcome, rounds_used, final_terms = null, escalation_reason = null, documents,
+  } = body;
+
   if (!OUTCOMES.has(outcome) || !Number.isInteger(rounds_used) ||
       rounds_used < 0 || rounds_used > 10) {
     throw badRequest("A valid outcome and rounds_used are required");
@@ -91,8 +96,7 @@ function readCompletion(body) {
   ])).toString("hex");
 
   return {
-    requisition_id,
-    claim_token: claim_token.toLowerCase(),
+    ...claim,
     outcome,
     final_terms,
     escalation_reason,
@@ -102,7 +106,10 @@ function readCompletion(body) {
   };
 }
 
-async function claimNegotiations(pool, limit) {
+export async function claimNegotiations(pool, limit) {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+    throw badRequest("limit must be an integer from 1 to 50");
+  }
   const { rows } = await pool.query(`
     WITH pending AS (
       SELECT requisition_id
@@ -204,7 +211,55 @@ async function saveCompletion(pool, documents, completion) {
   });
 }
 
-export function createBridgeRouter({ pool, bridgeToken, documents }) {
+export async function completeNegotiation(pool, documents, body) {
+  return saveCompletion(pool, documents, readCompletion(body));
+}
+
+export async function recordNegotiationFailure(pool, body) {
+  const { requisition_id, claim_token } = readClaim(body);
+  const { error = null } = body;
+  if (error !== null && (typeof error !== "string" || error.includes("\0"))) {
+    throw badRequest("error must be a string without null characters or null");
+  }
+
+  return inTransaction(pool, async (client) => {
+    const { rows: [requisition] } = await client.query(`
+      SELECT claim_token, status
+      FROM public.requisitions
+      WHERE requisition_id = $1
+      FOR UPDATE
+    `, [requisition_id]);
+    if (!requisition) {
+      throw new HttpError(404, "not_found", "Requisition not found");
+    }
+
+    const { rows: [previous] } = await client.query(`
+      SELECT error FROM public.negotiation_failures
+      WHERE requisition_id = $1 AND claim_token = $2
+    `, [requisition_id, claim_token]);
+    if (previous) {
+      if (previous.error !== error) {
+        throw new HttpError(409, "conflicting_failure", "A different failure was recorded for this claim");
+      }
+      return requisition.status;
+    }
+
+    if (requisition.claim_token !== claim_token) {
+      throw new HttpError(409, "invalid_claim", "The claim does not match this requisition");
+    }
+    if (requisition.status !== "NEGOTIATING") {
+      throw new HttpError(409, "invalid_state", "This requisition is no longer negotiating");
+    }
+
+    await client.query(`
+      INSERT INTO public.negotiation_failures (requisition_id, claim_token, error)
+      VALUES ($1, $2, $3)
+    `, [requisition_id, claim_token, error]);
+    return requisition.status;
+  });
+}
+
+export function createBridgeRouter({ pool, bridgeToken, documents, scheduleWebhooks }) {
   const router = express.Router();
   router.use(requireBridgeToken(bridgeToken));
 
@@ -214,13 +269,15 @@ export function createBridgeRouter({ pool, bridgeToken, documents }) {
     if (typeof limit !== "string" || !/^(?:[1-9]|10)$/.test(limit)) {
       throw badRequest("limit must be an integer from 1 to 10");
     }
-    res.json({ negotiations: await claimNegotiations(pool, Number(limit)) });
+    const negotiations = await claimNegotiations(pool, Number(limit));
+    scheduleWebhooks?.();
+    res.json({ negotiations });
   });
 
   router.post("/negotiation-completed", express.json({ limit: "26mb" }), async (req, res) => {
-    const completion = readCompletion(req.body);
-    const status = await saveCompletion(pool, documents, completion);
-    res.json({ requisition_id: completion.requisition_id, status });
+    const status = await completeNegotiation(pool, documents, req.body);
+    scheduleWebhooks?.();
+    res.json({ requisition_id: req.body.requisition_id, status });
   });
 
   return router;

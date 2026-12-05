@@ -1,14 +1,16 @@
 export class HttpError extends Error {
-  constructor(status, error, message) {
+  constructor(status, error, message, headers) {
     super(message);
     this.status = status;
     this.error = error;
+    this.headers = headers;
   }
 }
 
 export function handleError(error, req, res, next) {
   if (res.headersSent) return next(error);
   if (error instanceof HttpError) {
+    if (error.headers) res.set(error.headers);
     return res.status(error.status).json({ error: error.error, message: error.message });
   }
   if (error.type === 'entity.too.large') {

@@ -115,17 +115,16 @@ async function decide(connection, { id, key, party, body }) {
   return response;
 }
 
-export function createRequisitionRouter({ pool, documents, publicBaseUrl }) {
-  const router = Router();
-
-  router.post('/requisitions', requireScope('buyer'), async (req, res) => {
-    const input = schemas.parse(schemas.createRequisition, req.body);
-    if (input.buyer_org_id !== req.party.org_id) {
+export function createRequisitionOperations({ pool, publicBaseUrl }) {
+  async function submitRequisition({ party, body }) {
+    requireScope(party, 'buyer');
+    const input = schemas.parse(schemas.createRequisition, body);
+    if (input.buyer_org_id !== party.org_id) {
       throw new HttpError(403, 'forbidden', 'buyer_org_id must match the authenticated organization.');
     }
     const values = inputColumns.map((column) => input[column]);
     const placeholders = inputColumns.map((_, index) => `$${index + 1}`).join(', ');
-    const created = await inTransaction(pool, async (connection) => {
+    return inTransaction(pool, async (connection) => {
       const { rows: [submitted] } = await connection.query(
         `INSERT INTO public.requisitions (${inputColumns.join(', ')}) VALUES (${placeholders})
          RETURNING requisition_id, status, created_at`,
@@ -137,6 +136,57 @@ export function createRequisitionRouter({ pool, documents, publicBaseUrl }) {
       );
       return submitted;
     });
+  }
+
+  async function getRequisition({ party, requisitionId }) {
+    const id = schemas.parse(schemas.requisitionId, requisitionId);
+    const { rows: [row] } = await pool.query(
+      `SELECT ${resultColumns} FROM public.requisitions WHERE requisition_id = $1 AND ${orgColumn(party)} = $2`,
+      [id, party.org_id],
+    );
+    if (!row) throw missing();
+    return result(row, party, publicBaseUrl);
+  }
+
+  async function submitSupplierQuote({ party, requisitionId, body }) {
+    requireScope(party, 'supplier');
+    const id = schemas.parse(schemas.requisitionId, requisitionId);
+    const quote = schemas.parse(schemas.supplierQuote, body);
+    const { rows: [row] } = await pool.query(
+      `UPDATE public.requisitions
+       SET supplier_mandate = $3, supplier_opening_quote = $4, supplier_signatory = $5,
+           status = 'QUEUED_FOR_NEGOTIATION'
+       WHERE requisition_id = $1 AND supplier_org_id = $2
+         AND status IN ('SUBMITTED', 'AWAITING_SUPPLIER_QUOTE')
+       RETURNING ${resultColumns}`,
+      [id, party.org_id, quote.supplier_mandate, quote.supplier_opening_quote, quote.supplier_signatory],
+    );
+    if (!row) {
+      const { rows: [current] } = await pool.query(
+        'SELECT supplier_org_id FROM public.requisitions WHERE requisition_id = $1 AND supplier_org_id = $2',
+        [id, party.org_id],
+      );
+      if (!current) throw missing();
+      throw conflict('Requisition is not awaiting a supplier quote.');
+    }
+    return result(row, party, publicBaseUrl);
+  }
+
+  async function submitDecision({ party, requisitionId, idempotencyKey, body }) {
+    const id = schemas.parse(schemas.requisitionId, requisitionId);
+    const key = schemas.parse(schemas.idempotencyKey, idempotencyKey);
+    const decision = schemas.parse(schemas.decision, body);
+    return inTransaction(pool, (connection) => decide(connection, { id, key, party, body: decision }));
+  }
+
+  return { submitRequisition, getRequisition, submitSupplierQuote, submitDecision };
+}
+
+export function createRequisitionRouter({ pool, documents, operations }) {
+  const router = Router();
+
+  router.post('/requisitions', async (req, res) => {
+    const created = await operations.submitRequisition({ party: req.party, body: req.body });
     res.status(201).json(created);
   });
 
@@ -154,44 +204,20 @@ export function createRequisitionRouter({ pool, documents, publicBaseUrl }) {
   });
 
   router.get('/requisitions/:id', async (req, res) => {
-    const id = schemas.parse(schemas.requisitionId, req.params.id);
-    const { rows: [row] } = await pool.query(
-      `SELECT ${resultColumns} FROM public.requisitions WHERE requisition_id = $1 AND ${orgColumn(req.party)} = $2`,
-      [id, req.party.org_id],
-    );
-    if (!row) throw missing();
-    res.json(result(row, req.party, publicBaseUrl));
+    res.json(await operations.getRequisition({ party: req.party, requisitionId: req.params.id }));
   });
 
-  router.post('/requisitions/:id/quote', requireScope('supplier'), async (req, res) => {
-    const id = schemas.parse(schemas.requisitionId, req.params.id);
-    const body = schemas.parse(schemas.supplierQuote, req.body);
-    const { rows: [row] } = await pool.query(
-      `UPDATE public.requisitions
-       SET supplier_mandate = $3, supplier_opening_quote = $4, supplier_signatory = $5,
-           status = 'QUEUED_FOR_NEGOTIATION'
-       WHERE requisition_id = $1 AND supplier_org_id = $2
-         AND status IN ('SUBMITTED', 'AWAITING_SUPPLIER_QUOTE')
-       RETURNING ${resultColumns}`,
-      [id, req.party.org_id, body.supplier_mandate, body.supplier_opening_quote, body.supplier_signatory],
-    );
-    if (!row) {
-      const { rows: [current] } = await pool.query(
-        'SELECT supplier_org_id FROM public.requisitions WHERE requisition_id = $1 AND supplier_org_id = $2',
-        [id, req.party.org_id],
-      );
-      if (!current) throw missing();
-      throw conflict('Requisition is not awaiting a supplier quote.');
-    }
-    res.json(result(row, req.party, publicBaseUrl));
+  router.post('/requisitions/:id/quote', async (req, res) => {
+    res.json(await operations.submitSupplierQuote({ party: req.party, requisitionId: req.params.id, body: req.body }));
   });
 
   router.post('/requisitions/:id/decision', async (req, res) => {
-    const id = schemas.parse(schemas.requisitionId, req.params.id);
-    const key = schemas.parse(schemas.idempotencyKey, req.get('Idempotency-Key'));
-    const body = schemas.parse(schemas.decision, req.body);
-    const response = await inTransaction(pool, (connection) => decide(connection, { id, key, party: req.party, body }));
-    res.json(response);
+    res.json(await operations.submitDecision({
+      party: req.party,
+      requisitionId: req.params.id,
+      idempotencyKey: req.get('Idempotency-Key'),
+      body: req.body,
+    }));
   });
 
   router.get('/requisitions/:id/documents/:kind', async (req, res) => {

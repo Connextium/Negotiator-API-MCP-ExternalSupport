@@ -10,14 +10,22 @@ function secret(env, name) {
 }
 
 export function databaseConfig(env = process.env) {
-  return { databaseUrl: required(env, 'DATABASE_URL'), databaseCaFile: env.DATABASE_CA_FILE };
+  return {
+    databaseUrl: required(env, 'DATABASE_URL'),
+    databaseCaFile: env.DATABASE_CA_FILE,
+    databaseCaPem: env.DATABASE_CA_PEM,
+  };
 }
 
 export function serverConfig(env = process.env) {
   const port = Number(env.PORT ?? 3000);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT must be a valid port.');
 
-  const publicBaseUrl = new URL(env.PUBLIC_BASE_URL || `http://localhost:${port}`);
+  const deploymentHost = env.VERCEL_ENV === 'production'
+    ? env.VERCEL_PROJECT_PRODUCTION_URL || env.VERCEL_URL
+    : env.VERCEL_URL;
+  const defaultOrigin = deploymentHost ? `https://${deploymentHost}` : `http://localhost:${port}`;
+  const publicBaseUrl = new URL(env.PUBLIC_BASE_URL || defaultOrigin);
   if (!['https:', 'http:'].includes(publicBaseUrl.protocol) || publicBaseUrl.pathname !== '/'
       || publicBaseUrl.search || publicBaseUrl.hash || publicBaseUrl.username || publicBaseUrl.password) {
     throw new Error('PUBLIC_BASE_URL must be an HTTP(S) origin.');

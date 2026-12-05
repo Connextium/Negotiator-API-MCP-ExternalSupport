@@ -4,34 +4,37 @@ import { z } from 'zod';
 import * as contracts from './contracts.js';
 import { HttpError } from './errors.js';
 
-function requisitionPath(id) {
-  return `/v1/requisitions/${encodeURIComponent(id)}`;
-}
+function createMcpServer(operations, party) {
+  async function call(operation, input) {
+    try {
+      const payload = await operation({ ...input, party });
+      return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+    } catch (error) {
+      const knownError = error instanceof HttpError;
+      if (!knownError) console.error('MCP operation failed', { operation: operation.name, code: error.code });
+      const payload = knownError
+        ? { error: error.error, message: error.message }
+        : { error: 'internal_error', message: 'The request could not be completed.' };
+      return { content: [{ type: 'text', text: JSON.stringify(payload) }], isError: true };
+    }
+  }
 
-function result(message, isError = false, structuredContent) {
-  return {
-    content: [{ type: 'text', text: message }],
-    ...(isError ? { isError } : { structuredContent }),
-  };
-}
-
-function createMcpServer(callRest) {
   const server = new McpServer({ name: 'negotiation-api', version: '1.0.0' });
   server.registerTool('submit_requisition', {
     description: 'Submit a buyer mandate and open a new requisition.',
     inputSchema: contracts.createRequisition,
-  }, (input) => callRest('/v1/requisitions', { method: 'POST', body: input }));
+  }, (body) => call(operations.submitRequisition, { body }));
 
   server.registerTool('submit_supplier_quote', {
     description: 'Submit the supplier mandate and opening quote for a requisition.',
     inputSchema: contracts.supplierQuote.extend({ requisition_id: contracts.requisitionId }),
-  }, ({ requisition_id, ...body }) => callRest(`${requisitionPath(requisition_id)}/quote`, { method: 'POST', body }));
+  }, ({ requisition_id, ...body }) => call(operations.submitSupplierQuote, { requisitionId: requisition_id, body }));
 
   server.registerTool('get_negotiation_result', {
     description: 'Read the current status and available final outcome and documents.',
     inputSchema: z.object({ requisition_id: contracts.requisitionId }),
     annotations: { readOnlyHint: true },
-  }, ({ requisition_id }) => callRest(requisitionPath(requisition_id)));
+  }, ({ requisition_id }) => call(operations.getRequisition, { requisitionId: requisition_id }));
 
   server.registerTool('submit_decision', {
     description: 'Record a human decision to approve the finished outcome or start a new attempt.',
@@ -42,14 +45,14 @@ function createMcpServer(callRest) {
       comment: z.string().optional(),
       updated_mandate: z.string().optional(),
     }),
-  }, ({ requisition_id, idempotency_key, ...body }) => callRest(
-    `${requisitionPath(requisition_id)}/decision`,
-    { method: 'POST', body, idempotencyKey: idempotency_key },
+  }, ({ requisition_id, idempotency_key, ...body }) => call(
+    operations.submitDecision,
+    { requisitionId: requisition_id, idempotencyKey: idempotency_key, body },
   ));
   return server;
 }
 
-export function createMcpHandler({ publicBaseUrl }) {
+export function createMcpHandler({ publicBaseUrl, operations }) {
   return async (req, res) => {
     const origin = req.get('Origin');
     if (origin && origin !== publicBaseUrl) {
@@ -63,31 +66,7 @@ export function createMcpHandler({ publicBaseUrl }) {
       });
       return;
     }
-    // Use this server's socket, so a proxy or caller cannot supply the REST destination.
-    const { localAddress, localPort } = req.socket;
-    const host = localAddress.includes(':') ? `[${localAddress}]` : localAddress;
-    const restOrigin = `http://${host}:${localPort}`;
-    const callRest = async (path, { method = 'GET', body, idempotencyKey } = {}) => {
-      const headers = { Authorization: req.get('Authorization') };
-      if (body) headers['Content-Type'] = 'application/json';
-      if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
-
-      try {
-        const response = await fetch(new URL(path, restOrigin), {
-          method,
-          headers,
-          body: body && JSON.stringify(body),
-          redirect: 'error',
-          signal: AbortSignal.timeout(25_000),
-        });
-        const payload = await response.json();
-        return result(JSON.stringify(payload), !response.ok, payload);
-      } catch {
-        return result('The negotiation REST API is unavailable.', true);
-      }
-    };
-
-    const server = createMcpServer(callRest);
+    const server = createMcpServer(operations, req.party);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
