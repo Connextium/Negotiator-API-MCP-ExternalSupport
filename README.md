@@ -1,0 +1,87 @@
+# Negotiation API and MCP server
+
+The service implements the [Negotiation API](Specs/negotiation_api_openapi_001.yaml) and the external side of the [Quick integration](Specs/Implementation%20Plan.md). Supabase stores requisitions, OAuth client records, decision idempotency keys, queued webhook deliveries, and private Word documents.
+
+## Run the service
+
+Use Node.js 22 or newer. The workspace `.env` is configured for the [agentic-negotiator-api Supabase project](https://supabase.com/dashboard/project/xnjiyoasaywcgrowommb), where [migration 20261204000100](supabase/migrations/20261204000100_negotiation.sql) is applied. In a fresh workspace, use [.env.example](.env.example), apply that migration to the target Supabase project, and fill in the connection URL and server-only Storage key. Use the Supabase Connect panel for a direct or session pooler connection and set `DATABASE_CA_FILE` to the downloaded certificate when needed. Generate independent random values of at least 32 bytes for the three application secrets. [Supabase database connection guide](https://supabase.com/docs/guides/database/connecting-to-postgres)
+
+```sh
+npm ci
+npm start
+```
+
+For external access, run this as a persistent Node.js process behind HTTPS and set `PUBLIC_BASE_URL` to the HTTPS origin. The process also delivers pending webhooks.
+
+## REST and MCP clients
+
+Issue one credential for each buyer or supplier integration. The command prints its secret once. Pass it to the partner through a secure channel.
+
+```sh
+npm run client:create -- buyer-org buyer
+npm run client:create -- supplier-org supplier
+```
+
+Exchange the credential using HTTP Basic authentication and a form-encoded request.
+
+```sh
+curl --user "$CLIENT_ID:$CLIENT_SECRET" \
+  --data 'grant_type=client_credentials&scope=buyer' \
+  "$API_ORIGIN/oauth2/token"
+```
+
+Send the returned token as `Authorization: Bearer <token>` on `/v1/requisitions` and `/mcp` requests. Tokens expire after one hour. Setting `disabled_at` on the corresponding `oauth_clients` row immediately blocks that credential and its tokens.
+
+- `POST /v1/requisitions` acknowledges creation as `SUBMITTED`. The requisition is ready for a quote as soon as creation succeeds and reads as `AWAITING_SUPPLIER_QUOTE`.
+- `GET /v1/requisitions?party_org_id=<org>` lists the caller’s requisitions and accepts an optional `status` filter. `GET /v1/requisitions/<id>` returns the result as it becomes available. A supplied `buyer_opening_ask` is visible to both parties. Private mandates are available only to the authenticated Quick bridge.
+- `POST /v1/requisitions/<id>/quote` queues one attempt. `POST /v1/requisitions/<id>/decision` requires a UUID `Idempotency-Key`. A replay of the same decision returns the original response. Reusing a key with a different decision returns a conflict.
+- Document links use the same partner bearer token. Each party can download its own brief and the shared agreement.
+- The stateless Streamable HTTP endpoint at `/mcp` exposes `submit_requisition`, `submit_supplier_quote`, `get_negotiation_result`, and `submit_decision`. Configure the MCP client with the bearer token and renew it through `/oauth2/token`.
+
+## Quick bridge
+
+The Quick account owner configures a published agent and routine using the [bridge connector definition](integration/quick-bridge.openapi.json). Replace its example server origin with the hosted API origin before importing. Configure its header key as `Authorization` with the value `Bearer <QUICK_BRIDGE_TOKEN>` in the connector's authentication settings. Give the routine access to this connector and the published **Buyer–supplier negotiation with draft agreement** flow (`dcb4fb12-92ce-46fb-861f-552b68881560`). AWS documents a 15-minute minimum for native scheduled routines. The 1–2 minute cadence in the implementation plan requires a runner or trigger that supports it. [AWS Quick routines](https://docs.aws.amazon.com/quick/latest/userguide/working-with-routines.html)
+
+1. Poll `GET /internal/pending-negotiations`. It claims one queued requisition by default, or up to ten with `?limit=10`, and returns `negotiations`. Each entry contains `requisition_id`, `claim_token`, and the flow’s `inputs`. Use the bridge credential on both internal endpoints.
+2. Run the published flow once for each claim, passing `inputs` unchanged. Keep the claim token with the run output. Export the three `.docx` files before the flow workspace expires. Keep mandates, tokens, and private documents out of routine summaries.
+3. Send `POST /internal/negotiation-completed` with the claim and the full result. Encode each file as base64, up to 6 MiB per file. Use the same claim and body if the write-back fails or the response is lost. The API stores the files in the private bucket before committing the result.
+
+```json
+{
+  "requisition_id": "req_8f2a1c",
+  "claim_token": "4b1f0f4b-86a6-4926-a82e-401109f4bc91",
+  "outcome": "PRELIMINARY_AGREEMENT",
+  "final_terms": "Agreed terms",
+  "escalation_reason": null,
+  "rounds_used": 2,
+  "documents": {
+    "buyer_brief": "<base64>",
+    "supplier_brief": "<base64>",
+    "draft_agreement": "<base64>"
+  }
+}
+```
+
+A claimed requisition stays `NEGOTIATING` if the runner loses the claim or cannot confirm the flow outcome. Check Quick run history before recovery. If a run completed, post its output using the existing claim. If Quick confirms the flow never started, an operator can return that specific requisition to `QUEUED_FOR_NEGOTIATION` and clear its claim token and timestamp. This preserves one flow execution per attempt.
+
+## Webhooks
+
+The buyer can register an HTTPS `callback_url` when opening a requisition. The API queues events only after persisting the result. The initial attempt delivers `negotiation.quote_received` followed by `negotiation.completed`. A linked attempt delivers `negotiation.renegotiation_started` followed by `negotiation.completed`. Failed deliveries retry with backoff, so receivers should deduplicate by `requisition_id` and `event`.
+
+Provision the callback verifier with the buyer-specific signing key. Keep `WEBHOOK_SECRET` on the server.
+
+```sh
+node --env-file=.env --input-type=module -e \
+  'import { deriveWebhookSigningKey } from "./src/webhooks.js"; console.log(deriveWebhookSigningKey(process.env.WEBHOOK_SECRET, process.argv[1]))' \
+  buyer-org
+```
+
+Decode the hex signing key to bytes. Verify HMAC-SHA256 over the exact UTF-8 request body with the final `,"signature":"…"` field removed and the closing brace preserved. Compare the lowercase hex digest with the `X-Signature` header and the body's `signature` using constant-time comparison.
+
+## Test
+
+Use an isolated PostgreSQL database with the migration applied. The integration test starts the HTTP service, uses the MCP SDK, submits a simulated Quick completion, and uses in-memory document storage.
+
+```sh
+TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:54322/postgres npm test
+```

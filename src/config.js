@@ -1,0 +1,36 @@
+function required(env, name) {
+  if (!env[name]) throw new Error(`${name} is required.`);
+  return env[name];
+}
+
+function secret(env, name) {
+  const value = required(env, name);
+  if (Buffer.byteLength(value) < 32) throw new Error(`${name} must be at least 32 bytes.`);
+  return value;
+}
+
+export function databaseConfig(env = process.env) {
+  return { databaseUrl: required(env, 'DATABASE_URL'), databaseCaFile: env.DATABASE_CA_FILE };
+}
+
+export function serverConfig(env = process.env) {
+  const port = Number(env.PORT ?? 3000);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT must be a valid port.');
+
+  const publicBaseUrl = new URL(env.PUBLIC_BASE_URL || `http://localhost:${port}`);
+  if (!['https:', 'http:'].includes(publicBaseUrl.protocol) || publicBaseUrl.pathname !== '/'
+      || publicBaseUrl.search || publicBaseUrl.hash || publicBaseUrl.username || publicBaseUrl.password) {
+    throw new Error('PUBLIC_BASE_URL must be an HTTP(S) origin.');
+  }
+
+  return {
+    ...databaseConfig(env),
+    port,
+    publicBaseUrl: publicBaseUrl.origin,
+    supabaseUrl: required(env, 'SUPABASE_URL'),
+    supabaseServiceKey: required(env, 'SUPABASE_SERVICE_KEY'),
+    oauthTokenSecret: secret(env, 'OAUTH_TOKEN_SECRET'),
+    bridgeToken: secret(env, 'QUICK_BRIDGE_TOKEN'),
+    webhookSecret: secret(env, 'WEBHOOK_SECRET'),
+  };
+}

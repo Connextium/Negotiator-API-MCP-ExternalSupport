@@ -1,0 +1,208 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Negotiation Quick Bridge",
+    "version": "1.0.0",
+    "description": "Private operations for the AWS Quick routine that runs the published buyer–supplier negotiation flow."
+  },
+  "servers": [
+    {
+      "url": "https://api.negotiation.example.com",
+      "description": "Replace with the deployed API origin before importing."
+    }
+  ],
+  "security": [
+    {
+      "BridgeKey": []
+    }
+  ],
+  "paths": {
+    "/internal/pending-negotiations": {
+      "get": {
+        "operationId": "claimPendingNegotiations",
+        "summary": "Claim queued negotiations",
+        "description": "Atomically claims up to the configured limit and changes claimed requisitions to NEGOTIATING. For each returned entry, run published flow dcb4fb12-92ce-46fb-861f-552b68881560 exactly once, passing the inputs object unchanged. Keep the requisition ID and claim token for completeNegotiation.",
+        "x-amzn-operation-type": "write",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum number of requisitions to claim in this invocation.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10,
+              "default": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Claimed requisitions. An empty negotiations array means no work was available.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["negotiations"],
+                  "properties": {
+                    "negotiations": {
+                      "description": "JSON array of claimed requisitions. Each entry has requisition_id, claim_token, and inputs. The flow inputs always include the buyer mandate, supplier mandate, supplier opening quote, buyer name, supplier name, and maximum rounds. Optional inputs are included when provided.",
+                      "example": [
+                        {
+                          "requisition_id": "req_3ed9680f-7abb-44ac-9a47-ffeae5f60971",
+                          "claim_token": "25a0d88f-002d-4c01-9f1c-dd6ff3ad510f",
+                          "inputs": {
+                            "buyer_mandate": "Example private buyer mandate",
+                            "supplier_mandate": "Example private supplier mandate",
+                            "supplier_opening_quote": "Example opening quote",
+                            "buyer_name": "Buyer",
+                            "supplier_name": "Supplier",
+                            "max_rounds": 6,
+                            "part_number": "WIDGET-123",
+                            "item_specification": "Example item specification",
+                            "buyer_signatory": "Buyer signatory",
+                            "supplier_signatory": "Supplier signatory",
+                            "agreement_start_date": "2026-12-04",
+                            "unit_weight_lb": 2.5
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid limit."
+          },
+          "401": {
+            "description": "Missing or invalid bridge credential."
+          }
+        }
+      }
+    },
+    "/internal/negotiation-completed": {
+      "post": {
+        "operationId": "completeNegotiation",
+        "summary": "Write back a completed negotiation",
+        "description": "Use the requisition ID and claim token returned by claimPendingNegotiations. Submit the published flow's final outcome, result fields, and three generated Word documents. If write-back needs a retry, resend the same result and files using the same claim token.",
+        "x-amzn-operation-type": "write",
+        "requestBody": {
+          "required": true,
+          "description": "Final result and all three generated documents from the claimed flow run.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["requisition_id", "claim_token", "outcome", "rounds_used", "documents"],
+                "properties": {
+                  "requisition_id": {
+                    "type": "string",
+                    "description": "Claimed requisition ID."
+                  },
+                  "claim_token": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "Token returned alongside the claimed requisition."
+                  },
+                  "outcome": {
+                    "type": "string",
+                    "enum": ["PRELIMINARY_AGREEMENT", "ESCALATION_REQUIRED"],
+                    "description": "Final outcome reported by the flow."
+                  },
+                  "final_terms": {
+                    "type": "string",
+                    "nullable": true,
+                    "description": "Shared final terms when available."
+                  },
+                  "escalation_reason": {
+                    "type": "string",
+                    "nullable": true,
+                    "description": "Reason reported by the flow when escalation is required."
+                  },
+                  "rounds_used": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 10,
+                    "description": "Number of completed rounds, bounded by the claim's max_rounds."
+                  },
+                  "documents": {
+                    "type": "object",
+                    "description": "Base64 contents of the three DOCX files, up to 6 MiB per file before encoding.",
+                    "required": ["buyer_brief", "supplier_brief", "draft_agreement"],
+                    "properties": {
+                      "buyer_brief": {
+                        "type": "string",
+                        "description": "Base64 contents of the generated Buyer Brief."
+                      },
+                      "supplier_brief": {
+                        "type": "string",
+                        "description": "Base64 contents of the generated Supplier Brief."
+                      },
+                      "draft_agreement": {
+                        "type": "string",
+                        "description": "Base64 contents of the generated Draft Supply Agreement."
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Result stored. The current status is returned for an identical write-back that was already processed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["requisition_id", "status"],
+                  "properties": {
+                    "requisition_id": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": ["AWAITING_HUMAN_REVIEW", "AGREED", "WALKED_AWAY", "RENEGOTIATING"]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid completion payload."
+          },
+          "401": {
+            "description": "Missing or invalid bridge credential."
+          },
+          "404": {
+            "description": "Requisition not found."
+          },
+          "409": {
+            "description": "The claim is stale or the requisition already has a different result."
+          },
+          "413": {
+            "description": "Request body or document exceeds its size limit."
+          },
+          "502": {
+            "description": "Document storage is unavailable. Retry this write-back with the same result."
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "BridgeKey": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "Authorization",
+        "description": "Configure the complete Bearer credential in the connector secret."
+      }
+    }
+  }
+}

@@ -1,0 +1,398 @@
+openapi: 3.0.3
+info:
+  title: Buyer–Supplier Negotiation Integration API
+  version: "1.0.0"
+  description: >
+    External integration surface for 3rd-party buyer and supplier systems,
+    built around the existing, published Quick flow "Buyer–supplier
+    negotiation with draft agreement" (dcb4fb12-92ce-46fb-861f-552b68881560).
+    The agents negotiate autonomously through all configured rounds in ONE
+    run once both sides' private mandates are known, returning a final
+    outcome — agreement or walk-away — plus generated briefs and a draft
+    agreement for human review. Only the final outcome needs human review,
+    never an intermediate round. Re-negotiation creates a new, linked
+    requisition rather than resuming a prior run.
+servers:
+  - url: https://api.negotiation.example.com/v1
+    description: Production
+  - url: https://sandbox.negotiation.example.com/v1
+    description: Sandbox / integration testing
+
+security:
+  - OAuth2ClientCredentials: []
+
+tags:
+  - name: Requisitions
+    description: Buyer submission, supplier quote, result retrieval, and human decision
+  - name: Webhooks
+    description: Async push events (documented as callbacks on POST /requisitions)
+
+paths:
+  /requisitions:
+    post:
+      tags: [Requisitions]
+      summary: Buyer submits a new requisition
+      operationId: submitRequisition
+      security:
+        - OAuth2ClientCredentials: [buyer]
+      description: >
+        Creates a requisition in SUBMITTED status. Nothing runs in Quick yet
+        — the autonomous negotiation cannot start until the supplier also
+        submits their mandate and opening quote via POST
+        /requisitions/{id}/quote.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RequisitionCreateRequest'
+      responses:
+        '201':
+          description: Requisition created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequisitionCreateResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+      callbacks:
+        negotiationEvents:
+          '{$request.body#/callback_url}':
+            post:
+              requestBody:
+                content:
+                  application/json:
+                    schema:
+                      $ref: '#/components/schemas/WebhookEvent'
+              responses:
+                '200':
+                  description: Event received
+
+    get:
+      tags: [Requisitions]
+      summary: List requisitions visible to the calling org
+      operationId: listRequisitions
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/RequisitionStatus'
+        - name: party_org_id
+          in: query
+          required: true
+          schema:
+            type: string
+          description: Org ID of the calling party; must match the authenticated credential.
+      responses:
+        '200':
+          description: List of matching requisitions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  requisitions:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/RequisitionSummary'
+
+  /requisitions/{requisition_id}:
+    get:
+      tags: [Requisitions]
+      summary: Get current status, and the final result once available
+      operationId: getRequisition
+      description: >
+        Reads this API layer's own record — never a live query to Quick,
+        which holds no state between calls. Once status is
+        AWAITING_HUMAN_REVIEW or later, the response includes outcome,
+        final_terms, and links to the generated Buyer Brief, Supplier Brief,
+        and Draft Supply Agreement documents.
+      parameters:
+        - $ref: '#/components/parameters/RequisitionId'
+      responses:
+        '200':
+          description: Current requisition state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Requisition'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /requisitions/{requisition_id}/quote:
+    post:
+      tags: [Requisitions]
+      summary: Supplier submits their mandate and opening quote
+      operationId: submitSupplierQuote
+      description: >
+        This is the call that unlocks the negotiation. Once both the
+        buyer's and the supplier's private mandates are known, this API
+        layer queues the requisition for the bridge routine, which triggers
+        ONE run of the "Buyer–supplier negotiation with draft agreement"
+        flow. The agents then negotiate autonomously through all configured
+        rounds inside that single run — no further external calls are
+        needed until it completes.
+      security:
+        - OAuth2ClientCredentials: [supplier]
+      parameters:
+        - $ref: '#/components/parameters/RequisitionId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SupplierQuoteRequest'
+      responses:
+        '200':
+          description: Quote recorded; status moves to QUEUED_FOR_NEGOTIATION, then NEGOTIATING once the bridge routine picks it up
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Requisition'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Requisition is not awaiting a supplier quote (e.g. already negotiated)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /requisitions/{requisition_id}/decision:
+    post:
+      tags: [Requisitions]
+      summary: Record the human decision on a completed negotiation
+      operationId: submitDecision
+      description: >
+        Used only after status is AWAITING_HUMAN_REVIEW — there is no
+        mid-negotiation approval gate in this design. The decision is one
+        of: approve (accept a PRELIMINARY_AGREEMENT outcome, or accept the
+        walk-away on an ESCALATION_REQUIRED outcome) or renegotiate (supply
+        an updated mandate; this API layer creates a NEW linked requisition
+        pre-filled with the other side's unchanged mandate/quote and
+        re-queues it — the original run is never resumed).
+      parameters:
+        - $ref: '#/components/parameters/RequisitionId'
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: Client-generated UUID; replays with the same key return the original result instead of double-processing.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DecisionRequest'
+      responses:
+        '200':
+          description: Decision recorded; if renegotiate, response includes the new linked requisition_id
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DecisionResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Requisition is not yet AWAITING_HUMAN_REVIEW
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+components:
+  securitySchemes:
+    OAuth2ClientCredentials:
+      type: oauth2
+      flows:
+        clientCredentials:
+          tokenUrl: https://auth.negotiation.example.com/oauth2/token
+          scopes:
+            buyer: Act as a buyer-org integration
+            supplier: Act as a supplier-org integration
+
+  parameters:
+    RequisitionId:
+      name: requisition_id
+      in: path
+      required: true
+      schema: {type: string, example: req_8f2a1c}
+
+  responses:
+    BadRequest:
+      description: Invalid request payload
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Unauthorized:
+      description: Missing or invalid credentials
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+
+  schemas:
+    RequisitionStatus:
+      type: string
+      enum:
+        - SUBMITTED
+        - AWAITING_SUPPLIER_QUOTE
+        - QUEUED_FOR_NEGOTIATION
+        - NEGOTIATING
+        - AWAITING_HUMAN_REVIEW
+        - AGREED
+        - WALKED_AWAY
+        - RENEGOTIATING
+
+    RequisitionCreateRequest:
+      type: object
+      required: [buyer_org_id, supplier_org_id, buyer_mandate]
+      properties:
+        buyer_org_id: {type: string}
+        supplier_org_id: {type: string}
+        buyer_mandate:
+          type: string
+          description: >
+            Buyer's private requirements and limits, passed through
+            unchanged to the flow's buyer_mandate input once the supplier's
+            quote also arrives: item/spec, weekly demand and variability,
+            service level, carrying rate, ordering cost, unit weight, max
+            order size, total-cost ceiling, cash limit, competing quotes,
+            what the buyer can offer, acceptable payment terms.
+        buyer_opening_ask:
+          type: string
+          description: >
+            Informational only — the flow's shared negotiation log seeds
+            from the supplier's opening quote, not this field. Useful for
+            your own records and for the supplier to see what is being
+            requested before they quote.
+        buyer_name: {type: string, default: Buyer}
+        supplier_name: {type: string, default: Supplier}
+        max_rounds:
+          type: integer
+          default: 6
+          minimum: 1
+          maximum: 10
+          description: Maximum negotiation rounds (each round = one buyer turn + one supplier turn), passed through to the flow's max_rounds input.
+        part_number: {type: string}
+        item_specification: {type: string}
+        buyer_signatory: {type: string}
+        agreement_start_date: {type: string, format: date}
+        unit_weight_lb: {type: number}
+        callback_url:
+          type: string
+          format: uri
+          description: Webhook endpoint for this requisition's async events.
+
+    RequisitionCreateResponse:
+      type: object
+      properties:
+        requisition_id: {type: string}
+        status: {$ref: '#/components/schemas/RequisitionStatus'}
+        created_at: {type: string, format: date-time}
+
+    RequisitionSummary:
+      type: object
+      properties:
+        requisition_id: {type: string}
+        status: {$ref: '#/components/schemas/RequisitionStatus'}
+        buyer_org_id: {type: string}
+        supplier_org_id: {type: string}
+        updated_at: {type: string, format: date-time}
+
+    SupplierQuoteRequest:
+      type: object
+      required: [supplier_mandate, supplier_opening_quote]
+      properties:
+        supplier_mandate:
+          type: string
+          description: >
+            Supplier's private costs and limits, passed through unchanged to
+            the flow's supplier_mandate input: unit production cost, setup
+            cost per run, minimum margin, minimum lead time, weekly capacity
+            and overtime threshold, carrier freight rates, unit weight, what
+            the supplier can offer, acceptable payment terms.
+        supplier_opening_quote:
+          type: string
+          description: >
+            The supplier's opening quote as shared terms, passed through
+            unchanged to the flow's supplier_opening_quote input — this is
+            what seeds round 0 of the shared negotiation log: unit price,
+            order quantity, mean lead time and variation, freight rate and
+            minimum, incoterms, volume commitment, payment terms.
+        supplier_signatory: {type: string}
+
+    Requisition:
+      type: object
+      properties:
+        requisition_id: {type: string}
+        status: {$ref: '#/components/schemas/RequisitionStatus'}
+        buyer_org_id: {type: string}
+        supplier_org_id: {type: string}
+        outcome:
+          type: string
+          nullable: true
+          enum: [PRELIMINARY_AGREEMENT, ESCALATION_REQUIRED, null]
+          description: Populated once status reaches AWAITING_HUMAN_REVIEW.
+        final_terms: {type: string, nullable: true}
+        escalation_reason: {type: string, nullable: true}
+        rounds_used: {type: integer, nullable: true}
+        buyer_brief_url: {type: string, format: uri, nullable: true}
+        supplier_brief_url: {type: string, format: uri, nullable: true}
+        draft_agreement_url: {type: string, format: uri, nullable: true}
+        renegotiated_from_id:
+          type: string
+          nullable: true
+          description: Set when this requisition was created by a renegotiate decision on an earlier one.
+        updated_at: {type: string, format: date-time}
+
+    DecisionRequest:
+      type: object
+      required: [decision]
+      properties:
+        decision:
+          type: string
+          enum: [approve, renegotiate]
+        comment: {type: string}
+        updated_mandate:
+          type: string
+          description: Required when decision is renegotiate — the calling party's updated private mandate for the new attempt. The other party's last mandate/quote carries forward unchanged unless they also submit an update.
+
+    DecisionResponse:
+      type: object
+      properties:
+        requisition_id: {type: string}
+        status: {$ref: '#/components/schemas/RequisitionStatus'}
+        new_requisition_id:
+          type: string
+          nullable: true
+          description: Present only when decision was renegotiate — the id of the newly created, linked requisition.
+
+    WebhookEvent:
+      type: object
+      properties:
+        event:
+          type: string
+          enum:
+            - negotiation.quote_received
+            - negotiation.completed
+            - negotiation.renegotiation_started
+        requisition_id: {type: string}
+        data: {type: object}
+        signature:
+          type: string
+          description: HMAC-SHA256 signature of the payload, also sent as the X-Signature header.
+
+    Error:
+      type: object
+      properties:
+        error: {type: string}
+        message: {type: string}
