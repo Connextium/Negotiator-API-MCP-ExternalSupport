@@ -1,0 +1,38 @@
+[
+  {
+    "id": "negotiation-advisor",
+    "name": "Negotiation Advisor",
+    "description": "Understand sourcing positions, negotiation outcomes and next steps.",
+    "roles": ["buyer", "supplier"],
+    "instructions": "Focus on negotiation economics, tradeoffs and human review.",
+    "platform_tools": [
+      "list_requisitions",
+      "get_negotiation_result",
+      "read_document"
+    ]
+  },
+  {
+    "id": "document-reviewer",
+    "name": "Document Reviewer",
+    "description": "Review your private brief and the shared draft agreement.",
+    "roles": ["buyer", "supplier"],
+    "instructions": "Read the authorized document before discussing its contents. Identify assumptions, obligations and unclear terms.",
+    "platform_tools": ["get_negotiation_result", "read_document"]
+  },
+  {
+    "id": "supplier-insights",
+    "name": "Supplier Insights",
+    "description": "Bring supplier evidence into a sourcing conversation.",
+    "roles": ["buyer"],
+    "instructions": "Cite the source and date of supplier evidence. Distinguish evidence from a recommendation.",
+    "platform_tools": ["get_negotiation_result"],
+    "mcp": {
+      "endpoint": "https://replace-with-your-agent.example/mcp",
+      "read_tools": ["lookup_supplier", "read_risk_summary"],
+      "organization_argument": "organization_id",
+      "credentials": {
+        "acme-buyer": { "bearer_env": "ACME_SUPPLIER_INSIGHTS_TOKEN" }
+      }
+    }
+  }
+]

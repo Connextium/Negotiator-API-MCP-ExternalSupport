@@ -1,5 +1,7 @@
 # Negotiation API and MCP server
 
+The new [Procurement Lead AI workspace](workspace/README.md) adds a standalone React frontend, Google sign-in gateway, Advisor chat and a configurable MCP agent registry. It uses this service's existing public contracts and has its own package and deployment instructions. The original API and Quick bridge below remain unchanged.
+
 The service implements the [Negotiation API](Specs/negotiation_api_openapi_001.yaml) and the external side of the [Quick integration](Specs/Implementation%20Plan.md). Supabase stores requisitions, OAuth client records, decision idempotency keys, queued webhook deliveries, and private Word documents.
 
 ## Run the service
