@@ -102,7 +102,7 @@ The buyer can register an HTTPS `callback_url` when opening a requisition. The A
 Provision the callback verifier with the buyer-specific signing key. Keep `WEBHOOK_SECRET` on the server.
 
 ```sh
-node --env-file=.env --input-type=module -e \
+node --env-file=.env.dev --input-type=module -e \
   'import { deriveWebhookSigningKey } from "./src/webhooks.js"; console.log(deriveWebhookSigningKey(process.env.WEBHOOK_SECRET, process.argv[1]))' \
   buyer-org
 ```
