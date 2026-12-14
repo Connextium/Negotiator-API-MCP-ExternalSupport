@@ -23,6 +23,16 @@ The deployment attempts webhook delivery after Quick writes back a result and wh
 
 Quick result write-backs to either Vercel-hosted bridge endpoint must fit within Vercel's 4.5 MB limit, including the base64-encoded documents. [Vercel Functions limits](https://vercel.com/docs/functions/limitations)
 
+## Organization and role registration
+
+The trusted Work Companion gateway can call `POST /v1/organizations/register` with `Authorization: Bearer <ORGANIZATION_REGISTRATION_TOKEN>`. Configure a separate random token of at least 32 bytes in the backend; set that same value as `NEGOTIATOR_REGISTRATION_TOKEN` on the Companion. This credential is server-only and cannot be used as a procurement or Quick bridge access token. The route returns 503 when provisioning is unconfigured.
+
+Apply `20261214000200_organization_registration.sql` before deploying this release. The request contains `org_id` (UUID), `org_code`, `name`, `scope` (`buyer` or `supplier`), and a durable `request_id` (UUID). Organization identity is recorded once. Each role has its own receipt, client ID, hashed secret and fixed scope. Calling the endpoint twice, once per role, creates two distinct OAuth2 registrations. The existing `oauth_clients.scope` remains authoritative; a client cannot request the other role or `buyer supplier`.
+
+A successful response is `{org_id, org_code, scope, client_id, client_secret}` with `Cache-Control: no-store`. The Companion seals the secret on the server and returns only metadata to the browser. Persist the role's request ID before sending the request. Retrying that same organization/code/role/request ID returns the same client and secret after a lost response. A different receipt for an existing role, a conflicting organization code, or a revoked client returns 409. Keep the original `OAUTH_TOKEN_SECRET` available until any pending registrations are recovered: secret recovery uses a domain-separated HMAC of that key and the role receipt, verified against the stored scrypt hash. Rotating the signing key during an unresolved registration requires administrator reconciliation.
+
+The registration API does not expose or invoke the internal Quick bridge. Existing operator-created role credentials remain supported by the script below.
+
 ## REST and MCP clients
 
 Issue one credential for each buyer or supplier integration. The command prints its secret once. Pass it to the partner through a secure channel.

@@ -35,6 +35,7 @@ export function serverConfig(env = process.env) {
     port,
     publicBaseUrl: publicBaseUrl.origin,
     oauthTokenSecret: secret(env, 'OAUTH_TOKEN_SECRET'),
+    organizationRegistrationToken: env.ORGANIZATION_REGISTRATION_TOKEN ? secret(env, 'ORGANIZATION_REGISTRATION_TOKEN') : undefined,
     bridgeToken: secret(env, 'QUICK_BRIDGE_TOKEN'),
     webhookSecret: secret(env, 'WEBHOOK_SECRET'),
   };

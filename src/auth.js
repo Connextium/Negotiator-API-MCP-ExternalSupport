@@ -13,7 +13,7 @@ export async function hashClientSecret(secret) {
   return `scrypt$${salt}$${key.toString('hex')}`;
 }
 
-async function verifyClientSecret(secret, stored) {
+export async function verifyClientSecret(secret, stored) {
   const [, salt, hash] = /^scrypt\$([a-f0-9]{32})\$([a-f0-9]{128})$/.exec(stored) ?? [];
   if (!salt) return false;
   const key = await deriveKey(secret, salt, 64);
@@ -82,18 +82,20 @@ export function createAuth({ database, oauthTokenSecret }) {
       res.set('WWW-Authenticate', 'Basic realm="negotiation-api"');
       throw new HttpError(401, 'invalid_client', 'Invalid client credentials.');
     }
-    if (scope !== undefined && scope !== client.scope) {
+    const selectedScope = scope ?? client.scope;
+    if (client.scope !== selectedScope) {
       throw new HttpError(400, 'invalid_scope', 'The requested scope is unavailable to this client.');
     }
 
     const payload = {
       clientId: client.client_id,
+      scope: selectedScope,
       exp: Math.floor(Date.now() / 1000) + tokenLifetime,
       nonce: randomBytes(16).toString('base64url'),
     };
     const body = `na1.${Buffer.from(JSON.stringify(payload)).toString('base64url')}`;
     const accessToken = `${body}.${sign(body).toString('base64url')}`;
-    res.json({ access_token: accessToken, token_type: 'Bearer', expires_in: tokenLifetime, scope: client.scope });
+    res.json({ access_token: accessToken, token_type: 'Bearer', expires_in: tokenLifetime, scope: selectedScope });
   });
 
   async function authenticate(req, res, next) {
@@ -101,11 +103,12 @@ export function createAuth({ database, oauthTokenSecret }) {
     if (token) {
       const signature = Buffer.from(token[2], 'base64url');
       if (signature.length === 32 && timingSafeEqual(sign(token[1]), signature)) {
-        const { clientId, exp } = JSON.parse(Buffer.from(token[1].slice(4), 'base64url').toString('utf8'));
+        const { clientId, exp, scope } = JSON.parse(Buffer.from(token[1].slice(4), 'base64url').toString('utf8'));
         if (Number.isSafeInteger(exp) && exp > Math.floor(Date.now() / 1000)) {
           const client = await database.rpc('negotiator_oauth_client', { p_client_id: clientId });
-          if (client) {
-            req.party = { org_id: client.org_id, scope: client.scope };
+          const selectedScope = scope ?? client?.scope;
+          if (client && client.scope === selectedScope) {
+            req.party = { org_id: client.org_id, scope: selectedScope };
             req.integrationClientId = clientId;
             return next();
           }
