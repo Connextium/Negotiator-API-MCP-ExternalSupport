@@ -70,7 +70,7 @@ test('OAuth, REST, MCP, bridge completion, private documents, and human decision
       and not has_function_privilege('authenticated', oid, 'execute')
     ) as private from pg_proc where proname like 'negotiator_%'
   `);
-  assert.deepEqual(grants, { functions: 12, private: true });
+  assert.deepEqual(grants, { functions: 13, private: true });
 
   async function call(path, { method, token, body, key } = {}) {
     const headers = {};

@@ -1,5 +1,6 @@
 import { timingSafeEqual } from 'node:crypto';
 import express from 'express';
+import { createOrganizationRegistration } from './organization-registration.js';
 import { createAuth } from './auth.js';
 import { createBridgeAuth } from './bridge-auth.js';
 import { createBridgeMcpHandler } from './bridge-mcp.js';
@@ -10,7 +11,7 @@ import { createRequisitionOperations, createRequisitionRouter } from './requisit
 
 export function createApp({
   database, documents, publicBaseUrl, oauthTokenSecret, bridgeToken,
-  scheduleWebhooks, drainWebhooks, cronSecret,
+  scheduleWebhooks, drainWebhooks, cronSecret, organizationRegistrationToken,
   app = express(),
 }) {
   app.disable('x-powered-by');
@@ -24,6 +25,7 @@ export function createApp({
   const operations = createRequisitionOperations({ database, publicBaseUrl });
   const json = express.json({ limit: '256kb' });
   app.use('/oauth2', tokenRouter);
+  app.post('/v1/organizations/register', createOrganizationRegistration({ database, organizationRegistrationToken, oauthTokenSecret }));
   app.use(bridgeAuth.router);
   app.get('/v1/integration/identity', authenticate, (req, res) => {
     res.json({ org_id: req.party.org_id, scope: req.party.scope, client_id: req.integrationClientId });
