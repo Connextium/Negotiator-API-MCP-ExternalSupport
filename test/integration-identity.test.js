@@ -6,16 +6,14 @@ import { createApp } from '../src/app.js';
 test('integration identity is authenticated, organization-bound and revoked with its client', async (t) => {
   let revoked = false;
   const key = 'identity-test-signing-key';
-  const pool = {
-    query: async (_sql, params) => ({
-      rows:
-        revoked || params[0] !== 'buyer-client'
-          ? []
-          : [{ org_id: 'organization-one', scope: 'buyer' }],
-    }),
+  const database = {
+    async rpc(operation, args) {
+      assert.equal(operation, 'negotiator_oauth_client');
+      return revoked || args.p_client_id !== 'buyer-client' ? null : { org_id: 'organization-one', scope: 'buyer' };
+    },
   };
   const app = createApp({
-    pool,
+    database,
     documents: {},
     publicBaseUrl: 'https://api.example.test',
     oauthTokenSecret: key,

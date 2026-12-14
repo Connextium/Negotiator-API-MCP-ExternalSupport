@@ -6,15 +6,16 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { createApp } from '../src/app.js';
 import { hashClientSecret } from '../src/auth.js';
-import { createPool } from '../src/db.js';
-import { embeddedPool } from '../test-support/embedded-postgres.js';
-
-const databaseUrl = process.env.TEST_DATABASE_URL;
+import { createDatabase } from '../src/db.js';
+import { drainWebhookOutbox } from '../src/webhooks.js';
+import { embeddedSupabase } from '../test-support/embedded-postgres.js';
 
 test('OAuth, REST, MCP, bridge completion, private documents, and human decisions', {
   timeout: 30_000,
 }, async (t) => {
-  const pool = databaseUrl ? createPool({ databaseUrl }) : await embeddedPool();
+  const supabase = await embeddedSupabase();
+  const database = createDatabase(supabase.config, supabase.request);
+  t.after(() => supabase.close());
   const fixture = randomUUID();
   const buyer = `buyer-${fixture}`;
   const supplier = `supplier-${fixture}`;
@@ -22,11 +23,14 @@ test('OAuth, REST, MCP, bridge completion, private documents, and human decision
   const secret = 'integration-test-client-secret';
   const bridgeToken = 'integration-test-bridge-token';
   const cronSecret = 'integration-test-cron-secret';
+  const webhookSecret = 'integration-test-webhook-secret';
   let scheduledWebhooks = 0;
-  let cronDrains = 0;
+  let onUpload;
+  const delivered = [];
   const files = new Map();
   const documents = {
     async upload(path, bytes) {
+      await onUpload?.();
       files.set(path, bytes);
     },
     async download(path) {
@@ -34,11 +38,13 @@ test('OAuth, REST, MCP, bridge completion, private documents, and human decision
     },
   };
   const app = createApp({
-    pool, documents, bridgeToken, oauthTokenSecret: 'integration-test-oauth-signing-key',
+    database, documents, bridgeToken, oauthTokenSecret: 'integration-test-oauth-signing-key',
     publicBaseUrl: 'https://negotiation.example.test',
     cronSecret,
     scheduleWebhooks: () => { scheduledWebhooks += 1; },
-    drainWebhooks: async () => ++cronDrains,
+    drainWebhooks: () => drainWebhookOutbox({
+      database, webhookSecret, deliver: async (event) => { delivered.push(event); },
+    }),
   });
   const server = app.listen(0, '127.0.0.1');
   let client;
@@ -48,23 +54,23 @@ test('OAuth, REST, MCP, bridge completion, private documents, and human decision
       server.close(resolve);
       server.closeAllConnections();
     });
-    try {
-      const ids = 'SELECT requisition_id FROM public.requisitions WHERE buyer_org_id = $1';
-      await pool.query(`DELETE FROM public.webhook_outbox WHERE requisition_id IN (${ids})`, [buyer]);
-      await pool.query(`DELETE FROM public.idempotency_keys WHERE requisition_id IN (${ids})`, [buyer]);
-      await pool.query('DELETE FROM public.requisitions WHERE buyer_org_id = $1', [buyer]);
-      await pool.query('DELETE FROM public.oauth_clients WHERE client_id = ANY($1)', [[buyer, supplier, outsider]]);
-    } finally {
-      await pool.end();
-    }
   });
   await once(server, 'listening');
   const base = `http://127.0.0.1:${server.address().port}`;
   const secretHash = await hashClientSecret(secret);
-  await pool.query(`
-    INSERT INTO public.oauth_clients (client_id, org_id, scope, secret_hash)
-    VALUES ($1, $1, 'buyer', $4), ($2, $2, 'supplier', $4), ($3, $3, 'supplier', $4)
-  `, [buyer, supplier, outsider, secretHash]);
+  for (const [id, scope] of [[buyer, 'buyer'], [supplier, 'supplier'], [outsider, 'supplier']]) {
+    await database.rpc('negotiator_create_oauth_client', {
+      p_client_id: id, p_org_id: id, p_scope: scope, p_secret_hash: secretHash,
+    });
+  }
+  const { rows: [grants] } = await supabase.query(`
+    select count(*)::integer as functions, bool_and(
+      has_function_privilege('service_role', oid, 'execute')
+      and not has_function_privilege('anon', oid, 'execute')
+      and not has_function_privilege('authenticated', oid, 'execute')
+    ) as private from pg_proc where proname like 'negotiator_%'
+  `);
+  assert.deepEqual(grants, { functions: 12, private: true });
 
   async function call(path, { method, token, body, key } = {}) {
     const headers = {};
@@ -86,7 +92,7 @@ test('OAuth, REST, MCP, bridge completion, private documents, and human decision
   assert.equal((await call('/internal/webhook-outbox', { token: bridgeToken })).status, 401);
   assert.deepEqual(
     await (await call('/internal/webhook-outbox', { token: cronSecret })).json(),
-    { attempted: 1 },
+    { attempted: 0 },
   );
   assert.equal((await tokenFor(buyer, 'buyer', 'incorrect')).status, 401);
   assert.equal((await tokenFor(buyer, 'supplier')).status, 400);
@@ -212,7 +218,7 @@ test('OAuth, REST, MCP, bridge completion, private documents, and human decision
     method: 'POST', token: buyerToken, body: { decision: 'approve' }, key: randomUUID(),
   });
   assert.equal((await approval.json()).status, 'AGREED');
-  const { rows } = await pool.query(
+  const { rows } = await supabase.query(
     'SELECT event FROM public.webhook_outbox WHERE requisition_id IN ($1, $2) ORDER BY id',
     [claim.requisition_id, childClaim.requisition_id],
   );
@@ -221,6 +227,22 @@ test('OAuth, REST, MCP, bridge completion, private documents, and human decision
     'negotiation.renegotiation_started', 'negotiation.completed',
   ]);
   assert.ok(scheduledWebhooks > 0);
+
+  const attempts = await drainWebhookOutbox({
+    database, webhookSecret, limit: 1, deliver: async () => { throw new Error('Fixture delivery failed'); },
+  });
+  assert.equal(attempts, 1);
+  const { rows: [retry] } = await supabase.query(`
+    select id::text, attempts, lease_token, next_attempt_at > now() as waiting
+    from public.webhook_outbox where requisition_id = $1 and event = 'negotiation.quote_received'
+  `, [claim.requisition_id]);
+  assert.equal(retry.attempts, 1);
+  assert.equal(retry.lease_token, null);
+  assert.equal(retry.waiting, true);
+  await supabase.query('update public.webhook_outbox set next_attempt_at = now() where id = $1', [retry.id]);
+  assert.deepEqual(await (await call('/internal/webhook-outbox', { token: cronSecret })).json(), { attempted: 4 });
+  assert.deepEqual(delivered.filter((event) => event.requisition_id === claim.requisition_id)
+    .map((event) => event.event), ['negotiation.quote_received', 'negotiation.completed']);
 
   await t.test('private Quick MCP claims, acknowledgments, and REST interoperability', async (quick) => {
     const internalMcp = '/internal/mcp';
@@ -310,11 +332,11 @@ test('OAuth, REST, MCP, bridge completion, private documents, and human decision
     assert.deepEqual((await submitResult(failure)).structuredContent, failedAcknowledgment);
     assert.deepEqual((await submitResult(failure)).structuredContent, failedAcknowledgment);
     assert.equal((await submitResult({ ...failure, error: 'Different failure' })).isError, true);
-    const { rows: failures } = await pool.query(`
+    const { rows: failures } = await supabase.query(`
       SELECT claim_token, error FROM public.negotiation_failures WHERE requisition_id = $1
     `, [first.requisition_id]);
     assert.deepEqual(failures, [{ claim_token: first.claim_token, error: failure.error }]);
-    const { rows: failureEvents } = await pool.query(`
+    const { rows: failureEvents } = await supabase.query(`
       SELECT event FROM public.webhook_outbox WHERE requisition_id = $1
     `, [first.requisition_id]);
     assert.deepEqual(failureEvents, []);
@@ -345,5 +367,30 @@ test('OAuth, REST, MCP, bridge completion, private documents, and human decision
     assert.equal(reconciled.final_terms, quickCompletion.final_terms);
     const quickBrief = await call(new URL(reconciled.buyer_brief_url).pathname, { token: buyerToken });
     assert.deepEqual(Buffer.from(await quickBrief.arrayBuffer()), docx);
+
+    const alternateDocx = Buffer.concat([docx, Buffer.from([0x02])]);
+    const candidates = [docx, alternateDocx].map((bytes, index) => ({
+      ...completion, requisition_id: second.requisition_id, claim_token: second.claim_token,
+      escalation_reason: `Concurrent result ${index + 1}`,
+      documents: { ...completion.documents, buyer_brief: bytes.toString('base64') },
+    }));
+    const bothUploads = Promise.withResolvers();
+    let uploadCount = 0;
+    onUpload = () => {
+      if (++uploadCount === 6) bothUploads.resolve();
+      return bothUploads.promise;
+    };
+    let completed;
+    try {
+      completed = await Promise.all(candidates.map(complete));
+    } finally {
+      onUpload = undefined;
+    }
+    assert.deepEqual(completed.map(({ status }) => status).sort(), [200, 409]);
+    const winner = completed.findIndex(({ status }) => status === 200);
+    const result = await (await call(`/v1/requisitions/${second.requisition_id}`, { token: buyerToken })).json();
+    assert.equal(result.escalation_reason, candidates[winner].escalation_reason);
+    const winnerBrief = await call(new URL(result.buyer_brief_url).pathname, { token: buyerToken });
+    assert.deepEqual(Buffer.from(await winnerBrief.arrayBuffer()), [docx, alternateDocx][winner]);
   });
 });

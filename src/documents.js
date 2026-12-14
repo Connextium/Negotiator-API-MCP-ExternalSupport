@@ -1,4 +1,5 @@
 import { HttpError } from "./errors.js";
+import { supabaseHeaders } from "./supabase.js";
 
 export const DOCX_MEDIA_TYPE =
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
@@ -7,10 +8,7 @@ export const MAX_DOCUMENT_BYTES = 6 * 1024 * 1024;
 const BUCKET = "negotiations";
 
 export function createDocuments({ supabaseUrl, supabaseServiceKey }) {
-  const headers = { apikey: supabaseServiceKey };
-  if (!supabaseServiceKey.startsWith("sb_secret_")) {
-    headers.authorization = `Bearer ${supabaseServiceKey}`;
-  }
+  const headers = supabaseHeaders(supabaseServiceKey);
 
   async function request(path, method, body) {
     const encodedPath = path.split("/").map(encodeURIComponent).join("/");

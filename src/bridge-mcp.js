@@ -60,7 +60,7 @@ async function runTool(name, action) {
   }
 }
 
-function createBridgeMcpServer({ pool, documents, scheduleWebhooks }) {
+function createBridgeMcpServer({ database, documents, scheduleWebhooks }) {
   const server = new McpServer({ name: 'negotiation-bridge-internal', version: '1.0.0' });
 
   server.registerTool('get_pending_negotiations', {
@@ -68,7 +68,7 @@ function createBridgeMcpServer({ pool, documents, scheduleWebhooks }) {
     inputSchema: z.object({ limit: z.number().int().min(1).max(50).default(10) }),
     outputSchema: z.object({ pending: z.array(pendingItem), count: z.number().int().min(0) }),
   }, ({ limit }) => runTool('get_pending_negotiations', async () => {
-    const claims = await claimNegotiations(pool, limit);
+    const claims = await claimNegotiations(database, limit);
     scheduleWebhooks?.();
     const pending = claims.map(({ requisition_id, claim_token, inputs }) => ({ requisition_id, claim_token, ...inputs }));
     return { pending, count: pending.length };
@@ -80,15 +80,15 @@ function createBridgeMcpServer({ pool, documents, scheduleWebhooks }) {
     outputSchema: z.object({ acknowledged: z.literal(true), requisition_status: z.string() }),
   }, (body) => runTool('submit_negotiation_result', async () => {
     const requisition_status = body.run_status === 'success'
-      ? await completeNegotiation(pool, documents, body)
-      : await recordNegotiationFailure(pool, body);
+      ? await completeNegotiation(database, documents, body)
+      : await recordNegotiationFailure(database, body);
     scheduleWebhooks?.();
     return { acknowledged: true, requisition_status };
   }));
   return server;
 }
 
-export function createBridgeMcpHandler({ pool, documents, publicBaseUrl, scheduleWebhooks }) {
+export function createBridgeMcpHandler({ database, documents, publicBaseUrl, scheduleWebhooks }) {
   return async (req, res) => {
     const origin = req.get('Origin');
     if (origin && origin !== publicBaseUrl) {
@@ -103,7 +103,7 @@ export function createBridgeMcpHandler({ pool, documents, publicBaseUrl, schedul
       return;
     }
 
-    const server = createBridgeMcpServer({ pool, documents, scheduleWebhooks });
+    const server = createBridgeMcpServer({ database, documents, scheduleWebhooks });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,

@@ -1,16 +1,15 @@
-import { attachDatabasePool, waitUntil } from '@vercel/functions';
+import { waitUntil } from '@vercel/functions';
 import express from 'express';
 import { createApp } from './src/app.js';
 import { serverConfig } from './src/config.js';
-import { createPool } from './src/db.js';
+import { createDatabase } from './src/db.js';
 import { createDocuments } from './src/documents.js';
 import { drainWebhookOutbox } from './src/webhooks.js';
 
 const config = serverConfig();
-const pool = createPool({ ...config, poolSize: 2 });
-attachDatabasePool(pool);
+const database = createDatabase(config);
 
-const drainWebhooks = () => drainWebhookOutbox({ pool, webhookSecret: config.webhookSecret });
+const drainWebhooks = () => drainWebhookOutbox({ database, webhookSecret: config.webhookSecret });
 
 function scheduleWebhooks() {
   waitUntil(drainWebhooks().catch((error) => {
@@ -21,7 +20,7 @@ function scheduleWebhooks() {
 const app = createApp({
   ...config,
   app: express(),
-  pool,
+  database,
   documents: createDocuments(config),
   scheduleWebhooks,
   drainWebhooks,

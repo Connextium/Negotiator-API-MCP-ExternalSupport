@@ -1,6 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import express from "express";
-import { inTransaction } from "./db.js";
 import { MAX_DOCUMENT_BYTES } from "./documents.js";
 import { HttpError } from "./errors.js";
 
@@ -106,31 +105,11 @@ function readCompletion(body) {
   };
 }
 
-export async function claimNegotiations(pool, limit) {
+export async function claimNegotiations(database, limit) {
   if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
     throw badRequest("limit must be an integer from 1 to 50");
   }
-  const { rows } = await pool.query(`
-    WITH pending AS (
-      SELECT requisition_id
-      FROM requisitions
-      WHERE status = 'QUEUED_FOR_NEGOTIATION'
-      ORDER BY created_at, requisition_id
-      LIMIT $1
-      FOR UPDATE SKIP LOCKED
-    ), claimed AS (
-      UPDATE requisitions AS r
-      SET status = 'NEGOTIATING', claim_token = gen_random_uuid(), claimed_at = now()
-      FROM pending
-      WHERE r.requisition_id = pending.requisition_id
-      RETURNING r.requisition_id, r.claim_token, r.created_at, r.buyer_mandate,
-        r.supplier_mandate, r.supplier_opening_quote, r.buyer_name, r.supplier_name,
-        r.max_rounds, r.part_number, r.item_specification, r.buyer_signatory,
-        r.supplier_signatory, r.agreement_start_date::text AS agreement_start_date,
-        r.unit_weight_lb
-    )
-    SELECT * FROM claimed ORDER BY created_at, requisition_id
-  `, [limit]);
+  const rows = await database.rpc("negotiator_claim_negotiations", { p_limit: limit });
 
   return rows.map((row) => ({
     requisition_id: row.requisition_id,
@@ -140,126 +119,48 @@ export async function claimNegotiations(pool, limit) {
   }));
 }
 
-async function enqueueEvents(client, requisition, completion) {
-  const {
-    requisition_id, callback_url, supplier_org_id, renegotiated_from_id,
-  } = requisition;
-  if (!callback_url) return;
-
-  const [event, data] = renegotiated_from_id
-    ? ["negotiation.renegotiation_started", { renegotiated_from_id }]
-    : ["negotiation.quote_received", { supplier_org_id }];
-  const { outcome, final_terms, escalation_reason, rounds_used } = completion;
-
-  await client.query(`
-    INSERT INTO webhook_outbox (requisition_id, callback_url, event, data)
-    VALUES ($1, $2, $3, $4), ($1, $2, 'negotiation.completed', $5)
-  `, [
-    requisition_id, callback_url, event, data,
-    { outcome, final_terms, escalation_reason, rounds_used },
-  ]);
-}
-
-async function saveCompletion(pool, documents, completion) {
+export async function completeNegotiation(database, documents, body) {
   const {
     requisition_id, claim_token, fingerprint, outcome,
     final_terms, escalation_reason, rounds_used, files,
-  } = completion;
-  return inTransaction(pool, async (client) => {
-    const { rows: [requisition] } = await client.query(`
-      SELECT claim_token, completion_fingerprint, status, callback_url, supplier_org_id,
-        renegotiated_from_id, max_rounds, requisition_id
-      FROM requisitions
-      WHERE requisition_id = $1
-      FOR UPDATE
-    `, [requisition_id]);
+  } = readCompletion(body);
+  const args = {
+    p_requisition_id: requisition_id,
+    p_claim_token: claim_token,
+    p_fingerprint: fingerprint,
+    p_outcome: outcome,
+    p_final_terms: final_terms,
+    p_escalation_reason: escalation_reason,
+    p_rounds_used: rounds_used,
+  };
+  const existing = await database.rpc("negotiator_complete_requisition", { ...args, p_document_paths: null });
+  if (existing !== null) return existing;
 
-    if (!requisition) {
-      throw new HttpError(404, "not_found", "Requisition not found");
-    }
-    if (requisition.claim_token !== claim_token) {
-      throw new HttpError(409, "invalid_claim", "The claim does not match this requisition");
-    }
-    if (requisition.completion_fingerprint === fingerprint) {
-      return requisition.status;
-    }
-    if (requisition.status !== "NEGOTIATING") {
-      throw new HttpError(409, "invalid_state", "This requisition has already been completed");
-    }
-    if (rounds_used > requisition.max_rounds) {
-      throw badRequest("rounds_used exceeds the requisition's max_rounds");
-    }
+  // A different completion gets its own paths, so competing uploads preserve the accepted files.
+  const paths = DOCUMENT_NAMES.map((name) => `${requisition_id}/${claim_token}/${fingerprint}/${name}.docx`);
+  const uploads = await Promise.allSettled(
+    paths.map(async (path, index) => documents.upload(path, files[index])),
+  );
+  const failure = uploads.find(({ status }) => status === "rejected");
+  if (failure) throw failure.reason;
 
-    const paths = DOCUMENT_NAMES.map((name) => `${requisition_id}/${claim_token}/${name}.docx`);
-    // Finish every upload before releasing the row lock, including after a partial failure.
-    const uploads = await Promise.allSettled(
-      paths.map(async (path, index) => documents.upload(path, files[index])),
-    );
-    const failure = uploads.find(({ status }) => status === "rejected");
-    if (failure) throw failure.reason;
-
-    const { rows: [{ status }] } = await client.query(`
-      UPDATE requisitions
-      SET status = 'AWAITING_HUMAN_REVIEW', outcome = $2, final_terms = $3,
-        escalation_reason = $4, rounds_used = $5, buyer_brief_path = $6,
-        supplier_brief_path = $7, draft_agreement_path = $8, completion_fingerprint = $9
-      WHERE requisition_id = $1
-      RETURNING status
-    `, [requisition_id, outcome, final_terms, escalation_reason, rounds_used, ...paths, fingerprint]);
-    await enqueueEvents(client, requisition, completion);
-    return status;
-  });
+  return database.rpc("negotiator_complete_requisition", { ...args, p_document_paths: paths });
 }
 
-export async function completeNegotiation(pool, documents, body) {
-  return saveCompletion(pool, documents, readCompletion(body));
-}
-
-export async function recordNegotiationFailure(pool, body) {
+export async function recordNegotiationFailure(database, body) {
   const { requisition_id, claim_token } = readClaim(body);
   const { error = null } = body;
   if (error !== null && (typeof error !== "string" || error.includes("\0"))) {
     throw badRequest("error must be a string without null characters or null");
   }
-
-  return inTransaction(pool, async (client) => {
-    const { rows: [requisition] } = await client.query(`
-      SELECT claim_token, status
-      FROM public.requisitions
-      WHERE requisition_id = $1
-      FOR UPDATE
-    `, [requisition_id]);
-    if (!requisition) {
-      throw new HttpError(404, "not_found", "Requisition not found");
-    }
-
-    const { rows: [previous] } = await client.query(`
-      SELECT error FROM public.negotiation_failures
-      WHERE requisition_id = $1 AND claim_token = $2
-    `, [requisition_id, claim_token]);
-    if (previous) {
-      if (previous.error !== error) {
-        throw new HttpError(409, "conflicting_failure", "A different failure was recorded for this claim");
-      }
-      return requisition.status;
-    }
-
-    if (requisition.claim_token !== claim_token) {
-      throw new HttpError(409, "invalid_claim", "The claim does not match this requisition");
-    }
-    if (requisition.status !== "NEGOTIATING") {
-      throw new HttpError(409, "invalid_state", "This requisition is no longer negotiating");
-    }
-
-    await client.query(`
-      INSERT INTO public.negotiation_failures (requisition_id, claim_token, error)
-      VALUES ($1, $2, $3)
-    `, [requisition_id, claim_token, error]);
-    return requisition.status;
+  return database.rpc("negotiator_record_failure", {
+    p_requisition_id: requisition_id,
+    p_claim_token: claim_token,
+    p_error: error,
   });
 }
 
-export function createBridgeRouter({ pool, bridgeToken, documents, scheduleWebhooks }) {
+export function createBridgeRouter({ database, bridgeToken, documents, scheduleWebhooks }) {
   const router = express.Router();
   router.use(requireBridgeToken(bridgeToken));
 
@@ -269,13 +170,13 @@ export function createBridgeRouter({ pool, bridgeToken, documents, scheduleWebho
     if (typeof limit !== "string" || !/^(?:[1-9]|10)$/.test(limit)) {
       throw badRequest("limit must be an integer from 1 to 10");
     }
-    const negotiations = await claimNegotiations(pool, Number(limit));
+    const negotiations = await claimNegotiations(database, Number(limit));
     scheduleWebhooks?.();
     res.json({ negotiations });
   });
 
   router.post("/negotiation-completed", express.json({ limit: "26mb" }), async (req, res) => {
-    const status = await completeNegotiation(pool, documents, req.body);
+    const status = await completeNegotiation(database, documents, req.body);
     scheduleWebhooks?.();
     res.json({ requisition_id: req.body.requisition_id, status });
   });

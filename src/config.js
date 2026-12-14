@@ -9,11 +9,10 @@ function secret(env, name) {
   return value;
 }
 
-export function databaseConfig(env = process.env) {
+export function supabaseConfig(env = process.env) {
   return {
-    databaseUrl: required(env, 'DATABASE_URL'),
-    databaseCaFile: env.DATABASE_CA_FILE,
-    databaseCaPem: env.DATABASE_CA_PEM,
+    supabaseUrl: required(env, 'SUPABASE_URL'),
+    supabaseServiceKey: env.SUPABASE_SERVICE_KEY || required(env, 'SUPABASE_SERVICE_ROLE_KEY'),
   };
 }
 
@@ -32,11 +31,9 @@ export function serverConfig(env = process.env) {
   }
 
   return {
-    ...databaseConfig(env),
+    ...supabaseConfig(env),
     port,
     publicBaseUrl: publicBaseUrl.origin,
-    supabaseUrl: required(env, 'SUPABASE_URL'),
-    supabaseServiceKey: env.SUPABASE_SERVICE_KEY || required(env, 'SUPABASE_SERVICE_ROLE_KEY'),
     oauthTokenSecret: secret(env, 'OAUTH_TOKEN_SECRET'),
     bridgeToken: secret(env, 'QUICK_BRIDGE_TOKEN'),
     webhookSecret: secret(env, 'WEBHOOK_SECRET'),

@@ -55,7 +55,7 @@ function isProvided(value) {
   return typeof value === 'string' && value.length > 0;
 }
 
-export function createAuth({ pool, oauthTokenSecret }) {
+export function createAuth({ database, oauthTokenSecret }) {
   const tokenRouter = Router();
   const sign = (body) => createHmac('sha256', oauthTokenSecret).update(body).digest();
 
@@ -75,11 +75,7 @@ export function createAuth({ pool, oauthTokenSecret }) {
     const { clientId, clientSecret } = clientCredentials(req);
     let client;
     if (isProvided(clientId) && isProvided(clientSecret) && !clientId.includes('\0')) {
-      const result = await pool.query(
-        'SELECT client_id, scope, secret_hash FROM public.oauth_clients WHERE client_id = $1 AND disabled_at IS NULL',
-        [clientId],
-      );
-      client = result.rows[0];
+      client = await database.rpc('negotiator_oauth_client', { p_client_id: clientId, p_include_secret: true });
       if (!await verifyClientSecret(clientSecret, client?.secret_hash ?? dummyHash)) client = undefined;
     }
     if (!client) {
@@ -107,12 +103,9 @@ export function createAuth({ pool, oauthTokenSecret }) {
       if (signature.length === 32 && timingSafeEqual(sign(token[1]), signature)) {
         const { clientId, exp } = JSON.parse(Buffer.from(token[1].slice(4), 'base64url').toString('utf8'));
         if (Number.isSafeInteger(exp) && exp > Math.floor(Date.now() / 1000)) {
-          const { rows } = await pool.query(
-            'SELECT org_id, scope FROM public.oauth_clients WHERE client_id = $1 AND disabled_at IS NULL',
-            [clientId],
-          );
-          if (rows[0]) {
-            req.party = rows[0];
+          const client = await database.rpc('negotiator_oauth_client', { p_client_id: clientId });
+          if (client) {
+            req.party = { org_id: client.org_id, scope: client.scope };
             req.integrationClientId = clientId;
             return next();
           }

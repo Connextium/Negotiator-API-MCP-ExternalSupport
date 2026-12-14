@@ -9,7 +9,7 @@ import { createMcpHandler } from './mcp.js';
 import { createRequisitionOperations, createRequisitionRouter } from './requisitions.js';
 
 export function createApp({
-  pool, documents, publicBaseUrl, oauthTokenSecret, bridgeToken,
+  database, documents, publicBaseUrl, oauthTokenSecret, bridgeToken,
   scheduleWebhooks, drainWebhooks, cronSecret,
   app = express(),
 }) {
@@ -19,16 +19,16 @@ export function createApp({
     res.set('Cache-Control', 'no-store');
     next();
   });
-  const { tokenRouter, authenticate } = createAuth({ pool, oauthTokenSecret });
+  const { tokenRouter, authenticate } = createAuth({ database, oauthTokenSecret });
   const bridgeAuth = createBridgeAuth({ publicBaseUrl, bridgeToken, oauthTokenSecret });
-  const operations = createRequisitionOperations({ pool, publicBaseUrl });
+  const operations = createRequisitionOperations({ database, publicBaseUrl });
   const json = express.json({ limit: '256kb' });
   app.use('/oauth2', tokenRouter);
   app.use(bridgeAuth.router);
   app.get('/v1/integration/identity', authenticate, (req, res) => {
     res.json({ org_id: req.party.org_id, scope: req.party.scope, client_id: req.integrationClientId });
   });
-  app.use('/v1', authenticate, json, createRequisitionRouter({ pool, documents, operations }));
+  app.use('/v1', authenticate, json, createRequisitionRouter({ database, documents, operations }));
   if (cronSecret && drainWebhooks) {
     const expected = Buffer.from(`Bearer ${cronSecret}`);
     app.head('/internal/webhook-outbox', (req, res) => res.set('Allow', 'GET').sendStatus(405));
@@ -42,8 +42,8 @@ export function createApp({
     });
   }
   app.all('/internal/mcp', bridgeAuth.authenticate, express.json({ limit: '26mb' }),
-    createBridgeMcpHandler({ pool, documents, publicBaseUrl, scheduleWebhooks }));
-  app.use('/internal', createBridgeRouter({ pool, documents, bridgeToken, scheduleWebhooks }));
+    createBridgeMcpHandler({ database, documents, publicBaseUrl, scheduleWebhooks }));
+  app.use('/internal', createBridgeRouter({ database, documents, bridgeToken, scheduleWebhooks }));
   app.all('/mcp', authenticate, json, createMcpHandler({ publicBaseUrl, operations }));
   app.use((req, res, next) => next(new HttpError(404, 'not_found', 'Route not found.')));
   app.use(handleError);

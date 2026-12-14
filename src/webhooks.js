@@ -110,56 +110,25 @@ async function sendWebhook(event, secret) {
   });
 }
 
-async function claimEvent(pool) {
-  const { rows: [event] } = await pool.query(`
-    WITH candidate AS (
-      SELECT e.id
-      FROM webhook_outbox AS e
-      WHERE e.delivered_at IS NULL AND e.failed_at IS NULL
-        AND e.next_attempt_at <= now()
-        AND (e.lease_expires_at IS NULL OR e.lease_expires_at <= now())
-        AND NOT EXISTS (
-          SELECT 1
-          FROM webhook_outbox AS earlier
-          WHERE earlier.requisition_id = e.requisition_id
-            AND earlier.id < e.id
-            AND earlier.delivered_at IS NULL AND earlier.failed_at IS NULL
-        )
-      ORDER BY e.next_attempt_at, e.id
-      LIMIT 1
-      FOR UPDATE OF e SKIP LOCKED
-    ), leased AS (
-      UPDATE webhook_outbox AS e
-      SET lease_token = gen_random_uuid(), lease_expires_at = now() + interval '30 seconds'
-      FROM candidate
-      WHERE e.id = candidate.id
-      RETURNING e.id, e.lease_token, e.requisition_id, e.callback_url, e.event, e.data, e.attempts
-    )
-    SELECT leased.*, requisitions.buyer_org_id
-    FROM leased JOIN requisitions USING (requisition_id)
-  `);
-  return event;
-}
-
-async function recordDelivery(pool, event, delivered) {
+async function recordDelivery(database, event, delivered) {
   const attempts = event.attempts + 1;
   const backoffSeconds = 5 * 2 ** (attempts - 1);
-  await pool.query(`
-    UPDATE webhook_outbox
-    SET attempts = $3, lease_token = NULL, lease_expires_at = NULL,
-      delivered_at = CASE WHEN $4 THEN now() END,
-      failed_at = CASE WHEN $5 THEN now() END,
-      next_attempt_at = now() + $6::integer * interval '1 second'
-    WHERE id = $1 AND lease_token = $2
-  `, [event.id, event.lease_token, attempts, delivered, !delivered && attempts >= MAX_ATTEMPTS, backoffSeconds]);
+  await database.rpc("negotiator_record_webhook", {
+    p_id: event.id,
+    p_lease_token: event.lease_token,
+    p_attempts: attempts,
+    p_delivered: delivered,
+    p_failed: !delivered && attempts >= MAX_ATTEMPTS,
+    p_backoff_seconds: backoffSeconds,
+  });
 }
 
 export async function drainWebhookOutbox({
-  pool, webhookSecret, deliver = sendWebhook, limit = 10, signal,
+  database, webhookSecret, deliver = sendWebhook, limit = 10, signal,
 }) {
   let attempted = 0;
   while (!signal?.aborted && attempted < limit) {
-    const event = await claimEvent(pool);
+    const event = await database.rpc("negotiator_claim_webhook");
     if (!event) break;
     const key = Buffer.from(deriveWebhookSigningKey(webhookSecret, event.buyer_org_id), "hex");
     let delivered = false;
@@ -169,14 +138,14 @@ export async function drainWebhookOutbox({
     } catch {
       // Keep a failed delivery in the outbox until its next scheduled attempt.
     }
-    await recordDelivery(pool, event, delivered);
+    await recordDelivery(database, event, delivered);
     attempted += 1;
   }
   return attempted;
 }
 
 export function startWebhookWorker({
-  pool, webhookSecret, deliver = sendWebhook, pollIntervalMs = 2_000,
+  database, webhookSecret, deliver = sendWebhook, pollIntervalMs = 2_000,
 }) {
   const controller = new AbortController();
   let running;
@@ -184,7 +153,7 @@ export function startWebhookWorker({
   function tick() {
     if (!controller.signal.aborted && !running) {
       running = drainWebhookOutbox({
-        pool, webhookSecret, deliver, limit: Infinity, signal: controller.signal,
+        database, webhookSecret, deliver, limit: Infinity, signal: controller.signal,
       })
         .catch(() => console.error("Could not process the webhook outbox"))
         .finally(() => { running = undefined; });

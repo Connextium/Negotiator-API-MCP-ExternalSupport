@@ -1,37 +1,45 @@
-import { readFileSync } from 'node:fs';
-import pg from 'pg';
+import { HttpError } from './errors.js';
+import { supabaseHeaders } from './supabase.js';
 
-export function createPool({ databaseUrl, databaseCaFile, databaseCaPem, poolSize }) {
-  const config = { connectionString: databaseUrl, connectionTimeoutMillis: 10_000, max: poolSize };
-  const ca = databaseCaPem || (databaseCaFile && readFileSync(databaseCaFile, 'utf8'));
-  if (ca) {
-    const url = new URL(databaseUrl);
-    // Connection string SSL settings otherwise override pg's explicit CA.
-    url.searchParams.delete('sslmode');
-    config.connectionString = url.href;
-    config.ssl = { ca, rejectUnauthorized: true };
-  }
-  const pool = new pg.Pool(config);
-  pool.on('error', (error) => console.error('Idle database connection failed', { code: error.code }));
-  return pool;
+const domainErrors = {
+  400: ['invalid_request'],
+  404: ['not_found'],
+  409: ['conflict', 'invalid_claim', 'invalid_state', 'conflicting_failure'],
+};
+
+function databaseUnavailable(operation, status, code) {
+  console.error('Supabase database request failed', { operation, status, code });
+  return new HttpError(503, 'database_unavailable', 'Negotiation database is unavailable.');
 }
 
-export async function inTransaction(pool, operation) {
-  const connection = await pool.connect();
-  let rollbackError;
-  try {
-    await connection.query('BEGIN');
-    const result = await operation(connection);
-    await connection.query('COMMIT');
-    return result;
-  } catch (error) {
-    try {
-      await connection.query('ROLLBACK');
-    } catch (failure) {
-      rollbackError = failure;
-    }
-    throw error;
-  } finally {
-    connection.release(rollbackError);
-  }
+export function createDatabase({ supabaseUrl, supabaseServiceKey }, request = fetch) {
+  const baseUrl = new URL('/rest/v1/rpc/', supabaseUrl);
+  const headers = { ...supabaseHeaders(supabaseServiceKey), 'content-type': 'application/json' };
+
+  return {
+    async rpc(operation, args = {}) {
+      let response;
+      let data;
+      try {
+        response = await request(new URL(encodeURIComponent(operation), baseUrl), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(args),
+          redirect: 'error',
+          signal: AbortSignal.timeout(10_000),
+        });
+        data = response.status === 204 ? null : await response.json();
+      } catch {
+        throw databaseUnavailable(operation, response?.status);
+      }
+      if (response.ok) return data;
+
+      if (data?.code === `PT${response.status}` && domainErrors[response.status]?.includes(data.details)
+          && typeof data.message === 'string') {
+        throw new HttpError(response.status, data.details, data.message);
+      }
+      const code = typeof data?.code === 'string' && /^[A-Z0-9]{5,8}$/.test(data.code) ? data.code : undefined;
+      throw databaseUnavailable(operation, response.status, code);
+    },
+  };
 }
