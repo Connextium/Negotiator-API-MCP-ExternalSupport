@@ -179,9 +179,8 @@ paths:
       summary: Get current status, and the final result once available
       operationId: getRequisition
       description: >
-        Reads this API layer's own record — never a live query to Quick,
-        which holds no state between calls. Once status is
-        AWAITING_HUMAN_REVIEW or later, the response includes outcome,
+        Reads the current requisition and the Quick run recorded for its claim.
+        Once status is AWAITING_HUMAN_REVIEW or later, the response includes outcome,
         final_terms, and links to the generated Buyer Brief, Supplier Brief,
         and Draft Supply Agreement documents.
       parameters:
@@ -331,6 +330,12 @@ components:
         - WALKED_AWAY
         - RENEGOTIATING
 
+    QuickRunState:
+      type: string
+      nullable: true
+      enum: [CLAIMED, RUNNING, SUCCEEDED, FAILED, null]
+      description: State of the current claim's Quick run. Null when the requisition is unclaimed.
+
     RequisitionCreateRequest:
       type: object
       required: [buyer_org_id, supplier_org_id, buyer_mandate]
@@ -386,6 +391,9 @@ components:
         buyer_org_id: {type: string}
         supplier_org_id: {type: string}
         updated_at: {type: string, format: date-time}
+        flow_run_id: {type: string, minLength: 1, maxLength: 256, nullable: true}
+        flow_run_registered_at: {type: string, format: date-time, nullable: true}
+        run_state: {$ref: '#/components/schemas/QuickRunState'}
 
     SupplierQuoteRequest:
       type: object
@@ -416,6 +424,9 @@ components:
         status: {$ref: '#/components/schemas/RequisitionStatus'}
         buyer_org_id: {type: string}
         supplier_org_id: {type: string}
+        flow_run_id: {type: string, minLength: 1, maxLength: 256, nullable: true}
+        flow_run_registered_at: {type: string, format: date-time, nullable: true}
+        run_state: {$ref: '#/components/schemas/QuickRunState'}
         outcome:
           type: string
           nullable: true

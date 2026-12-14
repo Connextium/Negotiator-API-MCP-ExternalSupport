@@ -2,9 +2,10 @@ import { HttpError } from './errors.js';
 import { supabaseHeaders } from './supabase.js';
 
 const domainErrors = {
-  400: ['invalid_request'],
-  404: ['not_found'],
-  409: ['conflict', 'invalid_claim', 'invalid_state', 'conflicting_failure'],
+  400: ['invalid_request', 'VALIDATION_ERROR'],
+  404: ['not_found', 'INVALID_CLAIM'],
+  409: ['conflict', 'invalid_claim', 'invalid_state', 'conflicting_failure',
+    'INVALID_CLAIM', 'RUN_ID_CONFLICT', 'CLAIM_ALREADY_COMPLETED'],
 };
 
 function databaseUnavailable(operation, status, code) {

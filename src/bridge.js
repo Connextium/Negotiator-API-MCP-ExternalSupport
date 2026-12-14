@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import express from "express";
+import { flowRunId } from "./contracts.js";
 import { MAX_DOCUMENT_BYTES } from "./documents.js";
 import { HttpError } from "./errors.js";
 
@@ -73,8 +74,26 @@ function readClaim(body) {
   return { requisition_id, claim_token: claim_token.toLowerCase() };
 }
 
+function readFlowRunId(value) {
+  if (value == null) return null;
+  if (!flowRunId.safeParse(value).success) {
+    throw new HttpError(400, "VALIDATION_ERROR", "flow_run_id must contain 1 to 256 characters without null characters.");
+  }
+  return value;
+}
+
+function logFlowRun(message, { requisition_id, claim_token, flow_run_id }) {
+  if (flow_run_id === null) return;
+  const token = new RegExp(claim_token, "gi");
+  console.info(message, {
+    requisition_id: requisition_id.replace(token, "[redacted]"),
+    flow_run_id: flow_run_id.replace(token, "[redacted]"),
+  });
+}
+
 function readCompletion(body) {
   const claim = readClaim(body);
+  const flow_run_id = readFlowRunId(body.flow_run_id);
   const {
     outcome, rounds_used, final_terms = null, escalation_reason = null, documents,
   } = body;
@@ -89,6 +108,7 @@ function readCompletion(body) {
   }
 
   const files = DOCUMENT_NAMES.map((name) => readDocument(documents?.[name], name));
+  // Keep the result fingerprint stable when a retry adds its flow run ID.
   const fingerprint = digest(JSON.stringify([
     outcome, final_terms, escalation_reason, rounds_used,
     ...files.map((file) => digest(file).toString("hex")),
@@ -96,6 +116,7 @@ function readCompletion(body) {
 
   return {
     ...claim,
+    flow_run_id,
     outcome,
     final_terms,
     escalation_reason,
@@ -119,11 +140,25 @@ export async function claimNegotiations(database, limit) {
   }));
 }
 
+export async function registerFlowRun(database, body) {
+  const claim = readClaim(body);
+  const flow_run_id = readFlowRunId(body.flow_run_id);
+  const registration = await database.rpc("negotiator_register_flow_run", {
+    p_requisition_id: claim.requisition_id,
+    p_claim_token: claim.claim_token,
+    p_flow_run_id: flow_run_id,
+    p_started_at: body.started_at ?? null,
+  });
+  logFlowRun("Quick flow run registered", { ...claim, flow_run_id });
+  return registration;
+}
+
 export async function completeNegotiation(database, documents, body) {
+  const completion = readCompletion(body);
   const {
-    requisition_id, claim_token, fingerprint, outcome,
+    requisition_id, claim_token, flow_run_id, fingerprint, outcome,
     final_terms, escalation_reason, rounds_used, files,
-  } = readCompletion(body);
+  } = completion;
   const args = {
     p_requisition_id: requisition_id,
     p_claim_token: claim_token,
@@ -132,32 +167,39 @@ export async function completeNegotiation(database, documents, body) {
     p_final_terms: final_terms,
     p_escalation_reason: escalation_reason,
     p_rounds_used: rounds_used,
+    ...(flow_run_id === null ? {} : { p_flow_run_id: flow_run_id }),
   };
-  const existing = await database.rpc("negotiator_complete_requisition", { ...args, p_document_paths: null });
-  if (existing !== null) return existing;
+  let status = await database.rpc("negotiator_complete_requisition", { ...args, p_document_paths: null });
+  if (status === null) {
+    // A different completion gets its own paths, so competing uploads preserve the accepted files.
+    const paths = DOCUMENT_NAMES.map((name) => `${requisition_id}/${claim_token}/${fingerprint}/${name}.docx`);
+    const uploads = await Promise.allSettled(
+      paths.map(async (path, index) => documents.upload(path, files[index])),
+    );
+    const failure = uploads.find(({ status }) => status === "rejected");
+    if (failure) throw failure.reason;
 
-  // A different completion gets its own paths, so competing uploads preserve the accepted files.
-  const paths = DOCUMENT_NAMES.map((name) => `${requisition_id}/${claim_token}/${fingerprint}/${name}.docx`);
-  const uploads = await Promise.allSettled(
-    paths.map(async (path, index) => documents.upload(path, files[index])),
-  );
-  const failure = uploads.find(({ status }) => status === "rejected");
-  if (failure) throw failure.reason;
-
-  return database.rpc("negotiator_complete_requisition", { ...args, p_document_paths: paths });
+    status = await database.rpc("negotiator_complete_requisition", { ...args, p_document_paths: paths });
+  }
+  logFlowRun("Quick flow result recorded", completion);
+  return status;
 }
 
 export async function recordNegotiationFailure(database, body) {
-  const { requisition_id, claim_token } = readClaim(body);
+  const claim = readClaim(body);
+  const flow_run_id = readFlowRunId(body.flow_run_id);
   const { error = null } = body;
   if (error !== null && (typeof error !== "string" || error.includes("\0"))) {
     throw badRequest("error must be a string without null characters or null");
   }
-  return database.rpc("negotiator_record_failure", {
-    p_requisition_id: requisition_id,
-    p_claim_token: claim_token,
+  const status = await database.rpc("negotiator_record_failure", {
+    p_requisition_id: claim.requisition_id,
+    p_claim_token: claim.claim_token,
     p_error: error,
+    ...(flow_run_id === null ? {} : { p_flow_run_id: flow_run_id }),
   });
+  logFlowRun("Quick flow failure recorded", { ...claim, flow_run_id });
+  return status;
 }
 
 export function createBridgeRouter({ database, bridgeToken, documents, scheduleWebhooks }) {

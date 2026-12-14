@@ -30,12 +30,12 @@
               "properties": {
                 "requisition_id": {
                   "type": "string",
-                  "description": "This API layer's own id for the requisition; must be echoed back unchanged in the matching submit_negotiation_result call."
+                  "description": "Use this requisition ID when registering the Quick flow run and submitting its result."
                 },
                 "claim_token": {
                   "type": "string",
                   "format": "uuid",
-                  "description": "Pass this claim token unchanged to submit_negotiation_result."
+                  "description": "Pass this claim token unchanged to register_flow_run and submit_negotiation_result."
                 },
                 "buyer_mandate": { "type": "string" },
                 "supplier_mandate": { "type": "string" },
@@ -62,8 +62,37 @@
       }
     },
     {
+      "name": "register_flow_run",
+      "description": "Record which Quick flow run is handling a claimed requisition. Call this right after starting the flow, with the requisition ID, the claim token and the flow run ID. Calling it again with the same run ID is safe.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "requisition_id": { "type": "string" },
+          "claim_token": { "type": "string", "format": "uuid" },
+          "flow_run_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "started_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "description": "Optional start time reported by Quick."
+          }
+        },
+        "required": ["requisition_id", "claim_token", "flow_run_id"]
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "requisition_id": { "type": "string" },
+          "flow_run_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "run_state": { "type": "string", "enum": ["RUNNING"] },
+          "flow_run_registered_at": { "type": "string", "format": "date-time" }
+        },
+        "required": ["requisition_id", "flow_run_id", "run_state", "flow_run_registered_at"]
+      }
+    },
+    {
       "name": "submit_negotiation_result",
-      "description": "Report the outcome of a claimed Quick run after run_flow_tool returns success or failure. On success, send the generated Word document contents before Quick releases the run workspace. On failure, report the flow error for operator review.",
+      "description": "Record a finished Quick flow run against its claim. Include the flow_run_id of the Quick run that produced the result. On success, read the Buyer Brief, Supplier Brief, and Draft Agreement from the Quick run workspace and send each file as base64 in documents, together with outcome and rounds_used. On failure, send the claim and the flow error.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -75,6 +104,13 @@
             "type": "string",
             "format": "uuid",
             "description": "The claim token returned with the requisition."
+          },
+          "flow_run_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "nullable": true,
+            "description": "The opaque ID of the Quick flow run. If registered, it must match the claim's registered run ID."
           },
           "run_status": {
             "type": "string",

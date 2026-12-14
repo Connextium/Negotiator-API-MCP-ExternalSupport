@@ -31,7 +31,7 @@ function createMcpServer(operations, party) {
   }, ({ requisition_id, ...body }) => call(operations.submitSupplierQuote, { requisitionId: requisition_id, body }));
 
   server.registerTool('get_negotiation_result', {
-    description: 'Read the current status and available final outcome and documents.',
+    description: 'Read the current status, Quick flow run details, and available final outcome and documents.',
     inputSchema: z.object({ requisition_id: contracts.requisitionId }),
     annotations: { readOnlyHint: true },
   }, ({ requisition_id }) => call(operations.getRequisition, { requisitionId: requisition_id }));

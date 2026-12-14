@@ -7,6 +7,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { createApp } from '../src/app.js';
 import { hashClientSecret } from '../src/auth.js';
 import { createDatabase } from '../src/db.js';
+import { HttpError } from '../src/errors.js';
 import { drainWebhookOutbox } from '../src/webhooks.js';
 import { embeddedSupabase } from '../test-support/embedded-postgres.js';
 
@@ -70,7 +71,7 @@ test('OAuth, REST, MCP, bridge completion, private documents, and human decision
       and not has_function_privilege('authenticated', oid, 'execute')
     ) as private from pg_proc where proname like 'negotiator_%'
   `);
-  assert.deepEqual(grants, { functions: 13, private: true });
+  assert.deepEqual(grants, { functions: 15, private: true });
 
   async function call(path, { method, token, body, key } = {}) {
     const headers = {};
@@ -281,13 +282,19 @@ test('OAuth, REST, MCP, bridge completion, private documents, and human decision
       requestInit: { headers: { Authorization: `Bearer ${quickToken}` } },
     }));
     const { tools } = await bridge.listTools();
-    assert.deepEqual(tools.map(({ name }) => name), ['get_pending_negotiations', 'submit_negotiation_result']);
+    assert.deepEqual(tools.map(({ name }) => name), [
+      'get_pending_negotiations', 'register_flow_run', 'submit_negotiation_result',
+    ]);
+    assert.match(tools[1].description, /right after starting the flow/);
+    assert.equal(tools[1].inputSchema.properties.flow_run_id.maxLength, 256);
+    assert.match(tools[2].description, /flow_run_id/);
+    assert.ok(!tools[2].inputSchema.required.includes('flow_run_id'));
     const getPending = (args) => bridge.callTool({ name: 'get_pending_negotiations', arguments: args });
     const submitResult = (args) => bridge.callTool({ name: 'submit_negotiation_result', arguments: args });
+    const registerRun = (args) => bridge.callTool({ name: 'register_flow_run', arguments: args });
 
     const { supplier_mandate, supplier_opening_quote, supplier_signatory } = quote;
-    const quickIds = [];
-    for (const part_number of ['quick-1', 'quick-2']) {
+    async function queueRequisition(part_number) {
       const created = await call('/v1/requisitions', {
         method: 'POST', token: buyerToken, body: { ...input, part_number },
       });
@@ -298,8 +305,9 @@ test('OAuth, REST, MCP, bridge completion, private documents, and human decision
         method: 'POST', token: supplierToken, body: { supplier_mandate, supplier_opening_quote, supplier_signatory },
       });
       assert.equal(quoted.status, 200);
-      quickIds.push(requisition_id);
+      return requisition_id;
     }
+    const quickIds = [await queueRequisition('quick-1'), await queueRequisition('quick-2')];
 
     for (const limit of [0, 51, 1.5]) {
       assert.equal((await getPending({ limit })).isError, true);
@@ -392,5 +400,170 @@ test('OAuth, REST, MCP, bridge completion, private documents, and human decision
     assert.equal(result.escalation_reason, candidates[winner].escalation_reason);
     const winnerBrief = await call(new URL(result.buyer_brief_url).pathname, { token: buyerToken });
     assert.deepEqual(Buffer.from(await winnerBrief.arrayBuffer()), [docx, alternateDocx][winner]);
+
+    await quick.test('Quick run registration, result identity, and status are scoped to the claim', async (runs) => {
+      const logs = runs.mock.method(console, 'info', () => {});
+      const ids = [];
+      for (const label of ['registered-run', 'result-first-run', 'failed-run', 'competing-run']) {
+        ids.push(await queueRequisition(label));
+      }
+      const claims = (await getPending({ limit: ids.length })).structuredContent.pending;
+      const [registeredClaim, resultClaim, failedClaim, competingClaim] = ids.map((id) => {
+        const { requisition_id, claim_token } = claims.find((item) => item.requisition_id === id);
+        return { requisition_id, claim_token };
+      });
+      const statusPath = ({ requisition_id }) => `/v1/requisitions/${requisition_id}`;
+      async function readStatus(claim, token = buyerToken) {
+        const response = await call(statusPath(claim), { token });
+        assert.equal(response.status, 200);
+        return response.json();
+      }
+      const runFields = ({ flow_run_id, flow_run_registered_at, run_state }) => ({
+        flow_run_id, flow_run_registered_at, run_state,
+      });
+      function expectError(response, code) {
+        assert.equal(response.isError, true, JSON.stringify(response));
+        const body = JSON.parse(response.content[0].text);
+        assert.equal(body.error, code);
+        assert.ok(body.message);
+        for (const { claim_token } of claims) assert.ok(!body.message.includes(claim_token));
+      }
+
+      assert.deepEqual(runFields(await readStatus(registeredClaim)), {
+        flow_run_id: null, flow_run_registered_at: null, run_state: 'CLAIMED',
+      });
+      const flow_run_id = 'Quick:workspace/Run-01';
+      const started_at = '2026-12-14T08:30:15-08:00';
+      const registration = { ...registeredClaim, flow_run_id, started_at };
+      for (const invalid of [
+        { flow_run_id: '' }, { flow_run_id: 'x'.repeat(257) }, { flow_run_id: 'bad\0id' },
+        { flow_run_id: undefined }, { started_at: 'yesterday' }, { claim_token: 'invalid-uuid' },
+      ]) {
+        const rejected = await registerRun({ ...registration, ...invalid });
+        assert.equal(rejected.isError, true);
+        assert.match(rejected.content[0].text, /VALIDATION_ERROR/);
+      }
+      expectError(await registerRun({ ...registration, claim_token: resultClaim.claim_token }), 'INVALID_CLAIM');
+      expectError(await registerRun({ ...registration, requisition_id: 'missing-requisition' }), 'INVALID_CLAIM');
+      assert.equal((await readStatus(registeredClaim)).flow_run_id, null);
+
+      const recorded = (await registerRun(registration)).structuredContent;
+      assert.deepEqual(recorded, {
+        requisition_id: registeredClaim.requisition_id, flow_run_id, run_state: 'RUNNING',
+        flow_run_registered_at: recorded.flow_run_registered_at,
+      });
+      assert.ok(Number.isFinite(Date.parse(recorded.flow_run_registered_at)));
+      assert.notEqual(Date.parse(recorded.flow_run_registered_at), Date.parse(started_at));
+      const retry = await registerRun({ ...registration, started_at: null });
+      assert.deepEqual(retry.structuredContent, recorded);
+      expectError(await registerRun({ ...registration, flow_run_id: flow_run_id.toLowerCase() }), 'RUN_ID_CONFLICT');
+      const { rows: [run] } = await supabase.query(`
+        select flow_run_started_at from public.negotiation_flow_runs where requisition_id = $1
+      `, [registeredClaim.requisition_id]);
+      assert.equal(new Date(run.flow_run_started_at).getTime(), Date.parse(started_at));
+
+      assert.deepEqual(runFields(await readStatus(registeredClaim, supplierToken)), runFields(recorded));
+      const listed = await (await call(`/v1/requisitions?party_org_id=${buyer}&status=NEGOTIATING`, { token: buyerToken })).json();
+      assert.deepEqual(runFields(listed.requisitions.find((item) => item.requisition_id === recorded.requisition_id)), runFields(recorded));
+      const mcpStatus = await client.callTool({
+        name: 'get_negotiation_result', arguments: { requisition_id: recorded.requisition_id },
+      });
+      assert.deepEqual(runFields(mcpStatus.structuredContent), runFields(recorded));
+      assert.equal((await call(statusPath(registeredClaim), { token: outsiderToken })).status, 404);
+
+      const output = { ...completion, ...registeredClaim, run_status: 'success', flow_run_id };
+      const fileCount = files.size;
+      expectError(await submitResult({ ...output, flow_run_id: 'different-run' }), 'RUN_ID_CONFLICT');
+      expectError(await submitResult({ ...output, run_status: 'failed', flow_run_id: 'different-run' }), 'RUN_ID_CONFLICT');
+      assert.equal(files.size, fileCount);
+      const unchanged = await readStatus(registeredClaim);
+      assert.equal(unchanged.status, 'NEGOTIATING');
+      assert.equal(unchanged.outcome, null);
+      assert.deepEqual(runFields(unchanged), runFields(recorded));
+      assert.ok(!JSON.stringify(unchanged).includes(registeredClaim.claim_token));
+
+      const acknowledged = { acknowledged: true, requisition_status: 'AWAITING_HUMAN_REVIEW' };
+      assert.deepEqual((await submitResult(output)).structuredContent, acknowledged);
+      assert.deepEqual((await submitResult({ ...output, flow_run_id: null })).structuredContent, acknowledged);
+      assert.equal((await complete(output)).status, 200);
+      expectError(await submitResult({ ...output, flow_run_id: 'different-run' }), 'RUN_ID_CONFLICT');
+      expectError(await registerRun(registration), 'CLAIM_ALREADY_COMPLETED');
+      assert.deepEqual(runFields(await readStatus(registeredClaim)), { ...runFields(recorded), run_state: 'SUCCEEDED' });
+
+      const resultFirst = { ...output, ...resultClaim, flow_run_id: 'Quick:unregistered-success' };
+      onUpload = () => { throw new HttpError(502, 'storage_unavailable', 'Document storage is unavailable'); };
+      try {
+        assert.equal((await submitResult(resultFirst)).isError, true);
+      } finally {
+        onUpload = undefined;
+      }
+      assert.equal((await readStatus(resultClaim)).flow_run_id, null);
+      assert.deepEqual((await submitResult(resultFirst)).structuredContent, acknowledged);
+      const success = await readStatus(resultClaim);
+      assert.equal(success.run_state, 'SUCCEEDED');
+      assert.equal(success.flow_run_id, resultFirst.flow_run_id);
+      assert.ok(Number.isFinite(Date.parse(success.flow_run_registered_at)));
+
+      const uploadStarted = Promise.withResolvers();
+      const releaseUploads = Promise.withResolvers();
+      onUpload = () => {
+        uploadStarted.resolve();
+        return releaseUploads.promise;
+      };
+      const pendingResult = submitResult({ ...output, ...competingClaim, flow_run_id: 'Quick:uploading' });
+      const competingRegistration = { ...competingClaim, flow_run_id: 'Quick:registered-during-upload' };
+      let boundDuringUpload;
+      try {
+        const earlyResult = await Promise.race([uploadStarted.promise, pendingResult]);
+        assert.equal(earlyResult, undefined, 'The result waits for the document uploads');
+        boundDuringUpload = (await registerRun(competingRegistration)).structuredContent;
+      } finally {
+        releaseUploads.resolve();
+        onUpload = undefined;
+      }
+      expectError(await pendingResult, 'RUN_ID_CONFLICT');
+      const inProgress = await readStatus(competingClaim);
+      assert.equal(inProgress.outcome, null);
+      assert.deepEqual(runFields(inProgress), runFields(boundDuringUpload));
+      assert.deepEqual((await submitResult({ ...output, ...competingRegistration })).structuredContent, acknowledged);
+
+      const failed = { ...failedClaim, flow_run_id: 'Quick:unregistered-failure', run_status: 'failed', error: 'Run failed' };
+      assert.deepEqual((await submitResult(failed)).structuredContent, failedAcknowledgment);
+      assert.deepEqual((await submitResult(failed)).structuredContent, failedAcknowledgment);
+      expectError(await registerRun(failed), 'CLAIM_ALREADY_COMPLETED');
+      expectError(await submitResult({ ...failed, flow_run_id: 'different-run' }), 'RUN_ID_CONFLICT');
+      const failureStatus = await readStatus(failedClaim);
+      assert.equal(failureStatus.status, 'NEGOTIATING');
+      assert.equal(failureStatus.run_state, 'FAILED');
+      assert.equal(failureStatus.flow_run_id, failed.flow_run_id);
+      assert.ok(Number.isFinite(Date.parse(failureStatus.flow_run_registered_at)));
+
+      await supabase.query(`
+        update public.requisitions set status = 'QUEUED_FOR_NEGOTIATION', claim_token = null, claimed_at = null
+        where requisition_id = $1
+      `, [failedClaim.requisition_id]);
+      const [reclaimed] = (await getPending({ limit: 1 })).structuredContent.pending;
+      assert.equal(reclaimed.requisition_id, failedClaim.requisition_id);
+      assert.notEqual(reclaimed.claim_token, failedClaim.claim_token);
+      assert.equal((await readStatus(reclaimed)).run_state, 'CLAIMED');
+      expectError(await registerRun(failed), 'INVALID_CLAIM');
+      expectError(await submitResult(failed), 'INVALID_CLAIM');
+      const registeredAgain = await Promise.all(['Quick:retry-a', 'Quick:retry-b'].map((id) => registerRun({
+        requisition_id: reclaimed.requisition_id, claim_token: reclaimed.claim_token, flow_run_id: id,
+      })));
+      const active = registeredAgain.find((response) => !response.isError).structuredContent;
+      expectError(registeredAgain.find((response) => response.isError), 'RUN_ID_CONFLICT');
+      assert.deepEqual(runFields(await readStatus(reclaimed)), runFields(active));
+      const history = await supabase.query(`
+        select flow_run_id from public.negotiation_flow_runs where requisition_id = $1 order by flow_run_registered_at
+      `, [reclaimed.requisition_id]);
+      assert.deepEqual(history.rows.map((row) => row.flow_run_id), [failed.flow_run_id, active.flow_run_id]);
+
+      const entries = logs.mock.calls.map(({ arguments: args }) => args[1]);
+      assert.ok(entries.some((entry) => entry.requisition_id === recorded.requisition_id && entry.flow_run_id === flow_run_id));
+      assert.ok(entries.some((entry) => entry.requisition_id === resultClaim.requisition_id && entry.flow_run_id === success.flow_run_id));
+      const logText = JSON.stringify(entries);
+      for (const { claim_token } of [...claims, reclaimed]) assert.ok(!logText.includes(claim_token));
+    });
   });
 });

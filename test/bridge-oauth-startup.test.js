@@ -74,7 +74,9 @@ test('the Vercel entry point serves Quick bridge OAuth with Supabase configurati
     requestInit: { headers: { Authorization: `Bearer ${token}` } },
   }));
   const { tools } = await client.listTools();
-  assert.deepEqual(tools.map(({ name }) => name), ['get_pending_negotiations', 'submit_negotiation_result']);
+  assert.deepEqual(tools.map(({ name }) => name), [
+    'get_pending_negotiations', 'register_flow_run', 'submit_negotiation_result',
+  ]);
   const cron = await fetch(`${base}/internal/webhook-outbox`, {
     headers: { Authorization: `Bearer ${env.CRON_SECRET}` },
   });

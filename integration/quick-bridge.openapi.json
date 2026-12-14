@@ -107,6 +107,13 @@
                     "format": "uuid",
                     "description": "Token returned alongside the claimed requisition."
                   },
+                  "flow_run_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "nullable": true,
+                    "description": "Optional Quick flow run ID. If registered, it must match the claim's registered run ID."
+                  },
                   "outcome": {
                     "type": "string",
                     "enum": ["PRELIMINARY_AGREEMENT", "ESCALATION_REQUIRED"],

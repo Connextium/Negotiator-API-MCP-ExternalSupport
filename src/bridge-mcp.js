@@ -1,8 +1,8 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
-import { claimNegotiations, completeNegotiation, recordNegotiationFailure } from './bridge.js';
-import { requisitionId } from './contracts.js';
+import { claimNegotiations, completeNegotiation, recordNegotiationFailure, registerFlowRun } from './bridge.js';
+import { flowRunId, requisitionId } from './contracts.js';
 import { HttpError } from './errors.js';
 
 const claimToken = z.guid().describe('The claim token returned for this requisition.');
@@ -30,6 +30,7 @@ const pendingItem = z.object({
 const resultInput = z.object({
   requisition_id: requisitionId,
   claim_token: claimToken,
+  flow_run_id: flowRunId.nullish(),
   run_status: z.enum(['success', 'failed']).describe('The status from the Quick flow run.'),
   outcome: z.enum(['PRELIMINARY_AGREEMENT', 'ESCALATION_REQUIRED']).nullish().describe('Required for success.'),
   rounds_used: z.number().int().min(0).max(10).nullish().describe('Required for success.'),
@@ -44,6 +45,18 @@ const resultInput = z.object({
   supplier_brief_path: workspacePath,
   draft_agreement_path: workspacePath,
   error: optionalString.describe('The Quick flow error text when the run fails.'),
+});
+
+const registrationInput = z.object({
+  requisition_id: z.string({ error: 'VALIDATION_ERROR: requisition_id is required.' })
+    .refine((value) => requisitionId.safeParse(value).success, 'VALIDATION_ERROR: requisition_id must be a nonblank identifier.'),
+  claim_token: z.guid({ error: 'VALIDATION_ERROR: claim_token must be a UUID.' })
+    .describe('The claim token returned for this requisition.'),
+  flow_run_id: flowRunId,
+  started_at: z.iso.datetime({
+    offset: true, error: 'VALIDATION_ERROR: started_at must be an ISO 8601 timestamp with a timezone.',
+  }).refine((value) => !value.startsWith('0000-'), 'VALIDATION_ERROR: started_at must have a positive year.')
+    .nullish().describe('Optional start time reported by Quick.'),
 });
 
 async function runTool(name, action) {
@@ -74,8 +87,19 @@ function createBridgeMcpServer({ database, documents, scheduleWebhooks }) {
     return { pending, count: pending.length };
   }));
 
+  server.registerTool('register_flow_run', {
+    description: 'Record which Quick flow run is handling a claimed requisition. Call this right after starting the flow, with the requisition ID, the claim token and the flow run ID. Calling it again with the same run ID is safe.',
+    inputSchema: registrationInput,
+    outputSchema: z.object({
+      requisition_id: requisitionId,
+      flow_run_id: flowRunId,
+      run_state: z.literal('RUNNING'),
+      flow_run_registered_at: z.iso.datetime({ offset: true }),
+    }),
+  }, (body) => runTool('register_flow_run', () => registerFlowRun(database, body)));
+
   server.registerTool('submit_negotiation_result', {
-    description: 'Record a finished Quick flow run against its claim. On success, read the Buyer Brief, Supplier Brief, and Draft Agreement from the Quick run workspace and send each file as base64 in documents, together with outcome and rounds_used. On failure, send the claim and the flow error.',
+    description: 'Record a finished Quick flow run against its claim. Include the flow_run_id of the Quick run that produced the result. On success, read the Buyer Brief, Supplier Brief, and Draft Agreement from the Quick run workspace and send each file as base64 in documents, together with outcome and rounds_used. On failure, send the claim and the flow error.',
     inputSchema: resultInput,
     outputSchema: z.object({ acknowledged: z.literal(true), requisition_status: z.string() }),
   }, (body) => runTool('submit_negotiation_result', async () => {

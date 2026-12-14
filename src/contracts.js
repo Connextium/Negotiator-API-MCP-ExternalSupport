@@ -7,6 +7,11 @@ const requiredText = text.refine((value) => value.trim().length > 0, 'Must not b
 
 export const requisitionId = requiredText;
 export const idempotencyKey = z.guid();
+const flowRunIdMessage = 'VALIDATION_ERROR: flow_run_id must contain 1 to 256 characters without null characters.';
+export const flowRunId = z.string({ error: flowRunIdMessage })
+  .refine((value) => /^[^\0\uD800-\uDFFF]{1,256}$/u.test(value), flowRunIdMessage)
+  .meta({ minLength: 1, maxLength: 256 })
+  .describe('The opaque ID of the Quick flow run.');
 export const status = z.enum([
   'SUBMITTED',
   'AWAITING_SUPPLIER_QUOTE',
