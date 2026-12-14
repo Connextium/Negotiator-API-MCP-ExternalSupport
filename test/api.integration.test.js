@@ -7,14 +7,14 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { createApp } from '../src/app.js';
 import { hashClientSecret } from '../src/auth.js';
 import { createPool } from '../src/db.js';
+import { embeddedPool } from '../test-support/embedded-postgres.js';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 
 test('OAuth, REST, MCP, bridge completion, private documents, and human decisions', {
-  skip: !databaseUrl && 'Set TEST_DATABASE_URL to an isolated database with the migration applied.',
   timeout: 30_000,
 }, async (t) => {
-  const pool = createPool({ databaseUrl });
+  const pool = databaseUrl ? createPool({ databaseUrl }) : await embeddedPool();
   const fixture = randomUUID();
   const buyer = `buyer-${fixture}`;
   const supplier = `supplier-${fixture}`;
@@ -94,6 +94,8 @@ test('OAuth, REST, MCP, bridge completion, private documents, and human decision
   const supplierToken = (await (await tokenFor(supplier, 'supplier')).json()).access_token;
   const outsiderToken = (await (await tokenFor(outsider, 'supplier')).json()).access_token;
   assert.ok(buyerToken && supplierToken && outsiderToken);
+  assert.deepEqual(await (await call('/v1/integration/identity', { token: buyerToken })).json(), {org_id: buyer, scope: 'buyer', client_id: buyer});
+  assert.deepEqual(await (await call('/v1/integration/identity', { token: supplierToken })).json(), {org_id: supplier, scope: 'supplier', client_id: supplier});
 
   const mandate = '  Buyer private\nterms  ';
   const input = {

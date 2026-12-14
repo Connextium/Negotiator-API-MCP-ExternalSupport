@@ -113,6 +113,7 @@ export function createAuth({ pool, oauthTokenSecret }) {
           );
           if (rows[0]) {
             req.party = rows[0];
+            req.integrationClientId = clientId;
             return next();
           }
         }

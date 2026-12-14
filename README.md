@@ -40,6 +40,7 @@ curl --user "$CLIENT_ID:$CLIENT_SECRET" \
 
 Send the returned token as `Authorization: Bearer <token>` on `/v1/requisitions` and `/mcp` requests. Tokens expire after one hour. Setting `disabled_at` on the corresponding `oauth_clients` row immediately blocks that credential and its tokens.
 
+- `GET /v1/integration/identity` returns the authenticated client’s `org_id`, `scope`, and `client_id`. Use it to verify a configured organization integration; it does not reveal credentials or requisition data. It uses the same bearer validation and immediate client-revocation checks as REST and MCP.
 - `POST /v1/requisitions` acknowledges creation as `SUBMITTED`. The requisition is ready for a quote as soon as creation succeeds and reads as `AWAITING_SUPPLIER_QUOTE`.
 - `GET /v1/requisitions?party_org_id=<org>` lists the caller’s requisitions and accepts an optional `status` filter. `GET /v1/requisitions/<id>` returns the result as it becomes available. A supplied `buyer_opening_ask` is visible to both parties. Private mandates are available only to the authenticated Quick bridge.
 - `POST /v1/requisitions/<id>/quote` queues one attempt. `POST /v1/requisitions/<id>/decision` requires a UUID `Idempotency-Key`. A replay of the same decision returns the original response. Reusing a key with a different decision returns a conflict.
@@ -111,7 +112,7 @@ Decode the hex signing key to bytes. Verify HMAC-SHA256 over the exact UTF-8 req
 
 ## Test
 
-Use an isolated PostgreSQL database with both migrations applied. The integration test starts the HTTP service, exercises the public and internal MCP tools, submits a simulated Quick completion, and uses in-memory document storage.
+By default, tests use an isolated embedded PostgreSQL database with both migrations applied. To validate against a separately managed test PostgreSQL database, set `TEST_DATABASE_URL`. The integration test starts the HTTP service, exercises the public and internal MCP tools, submits a simulated Quick completion, and uses in-memory document storage.
 
 ```sh
 TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:54322/postgres npm test

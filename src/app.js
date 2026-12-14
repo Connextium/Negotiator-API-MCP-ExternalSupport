@@ -25,6 +25,9 @@ export function createApp({
   const json = express.json({ limit: '256kb' });
   app.use('/oauth2', tokenRouter);
   app.use(bridgeAuth.router);
+  app.get('/v1/integration/identity', authenticate, (req, res) => {
+    res.json({ org_id: req.party.org_id, scope: req.party.scope, client_id: req.integrationClientId });
+  });
   app.use('/v1', authenticate, json, createRequisitionRouter({ pool, documents, operations }));
   if (cronSecret && drainWebhooks) {
     const expected = Buffer.from(`Bearer ${cronSecret}`);

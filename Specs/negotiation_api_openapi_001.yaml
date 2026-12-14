@@ -22,12 +22,39 @@ security:
   - OAuth2ClientCredentials: []
 
 tags:
+  - name: Integration
+    description: Authenticated organization and market-role identity
   - name: Requisitions
     description: Buyer submission, supplier quote, result retrieval, and human decision
   - name: Webhooks
     description: Async push events (documented as callbacks on POST /requisitions)
 
 paths:
+  /integration/identity:
+    get:
+      tags: [Integration]
+      summary: Verify the authenticated organization and market role
+      operationId: getIntegrationIdentity
+      description: Returns the bearer token's server-derived client identity without credentials or requisition data.
+      responses:
+        '200':
+          description: Authenticated integration identity
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [org_id, scope, client_id]
+                properties:
+                  org_id:
+                    type: string
+                  scope:
+                    type: string
+                    enum: [buyer, supplier]
+                  client_id:
+                    type: string
+        '401':
+          description: Missing, expired, invalid, or revoked bearer credential
   /requisitions:
     post:
       tags: [Requisitions]
