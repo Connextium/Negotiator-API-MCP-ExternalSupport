@@ -36,7 +36,7 @@ export function serverConfig(env = process.env) {
     port,
     publicBaseUrl: publicBaseUrl.origin,
     supabaseUrl: required(env, 'SUPABASE_URL'),
-    supabaseServiceKey: required(env, 'SUPABASE_SERVICE_KEY'),
+    supabaseServiceKey: env.SUPABASE_SERVICE_KEY || required(env, 'SUPABASE_SERVICE_ROLE_KEY'),
     oauthTokenSecret: secret(env, 'OAUTH_TOKEN_SECRET'),
     bridgeToken: secret(env, 'QUICK_BRIDGE_TOKEN'),
     webhookSecret: secret(env, 'WEBHOOK_SECRET'),
