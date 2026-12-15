@@ -13,6 +13,7 @@ export async function embeddedSupabase(supabaseServiceKey = 'sb_secret_fixture')
     '20261213000100_negotiator_data_api.sql',
     '20261214000200_organization_registration.sql',
     '20261214000500_negotiator_flow_runs.sql',
+    '20261215000100_organization_registration_environments.sql',
   ]) {
     await db.exec(
       await readFile(new URL(`../supabase/migrations/${file}`, import.meta.url), 'utf8')
