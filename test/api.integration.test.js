@@ -548,6 +548,9 @@ test('OAuth, REST, MCP, bridge completion, private documents, and human decision
       assert.equal((await readStatus(reclaimed)).run_state, 'CLAIMED');
       expectError(await registerRun(failed), 'INVALID_CLAIM');
       expectError(await submitResult(failed), 'INVALID_CLAIM');
+      expectError(await registerRun({
+        requisition_id: reclaimed.requisition_id, claim_token: reclaimed.claim_token, flow_run_id: failed.flow_run_id,
+      }), 'RUN_ID_CONFLICT');
       const registeredAgain = await Promise.all(['Quick:retry-a', 'Quick:retry-b'].map((id) => registerRun({
         requisition_id: reclaimed.requisition_id, claim_token: reclaimed.claim_token, flow_run_id: id,
       })));
@@ -566,7 +569,7 @@ test('OAuth, REST, MCP, bridge completion, private documents, and human decision
       for (const { claim_token } of [...claims, reclaimed]) assert.ok(!logText.includes(claim_token));
     });
 
-    await quick.test('closure preserves late results and either party can start one new attempt with the saved inputs', async () => {
+    await quick.test('closure preserves late results and a new attempt rejects the previous Quick run ID', async () => {
       const close = (id, token) => call(`/v1/requisitions/${id}/close`, { method: 'POST', token });
       const restart = (id, token) => call(`/v1/requisitions/${id}/restart`, { method: 'POST', token });
       const read = async (id, token = buyerToken) => (await call(`/v1/requisitions/${id}`, { token })).json();
@@ -592,7 +595,10 @@ test('OAuth, REST, MCP, bridge completion, private documents, and human decision
       const awaitingRestart = await restart(waiting, buyerToken);
       assert.equal(awaitingRestart.status, 200);
       const { new_requisition_id: awaitingQuote } = await awaitingRestart.json();
-      assert.equal((await read(awaitingQuote, supplierToken)).status, 'AWAITING_SUPPLIER_QUOTE');
+      const unquotedAttempt = await read(awaitingQuote, supplierToken);
+      assert.equal(unquotedAttempt.status, 'AWAITING_SUPPLIER_QUOTE');
+      assert.equal(unquotedAttempt.flow_run_id, null);
+      assert.equal(unquotedAttempt.run_state, null);
 
       const queued = await queueRequisition('close-queued');
       await closedRecord(await close(queued, buyerToken), 'QUEUED_FOR_NEGOTIATION');
@@ -640,6 +646,9 @@ test('OAuth, REST, MCP, bridge completion, private documents, and human decision
         assert.ok(original.draft_agreement_url);
         const followUp = await read(next, token);
         assert.equal(followUp.status, 'QUEUED_FOR_NEGOTIATION');
+        assert.equal(followUp.run_state, null);
+        assert.equal(followUp.flow_run_id, null);
+        assert.equal(followUp.flow_run_registered_at, null);
         assert.equal(followUp.renegotiated_from_id, requisition_id);
         assert.equal(followUp.final_terms, null);
       }
@@ -654,6 +663,49 @@ test('OAuth, REST, MCP, bridge completion, private documents, and human decision
       const { requisition_id: previousId, claim_token: previousClaim, ...previousInputs } = active;
       const { requisition_id: nextId, claim_token: nextToken, ...nextInputs } = nextClaim;
       assert.deepEqual(nextInputs, previousInputs);
+
+      const claimedAttempt = await read(next);
+      assert.equal(claimedAttempt.status, 'NEGOTIATING');
+      assert.equal(claimedAttempt.run_state, 'CLAIMED');
+      assert.equal(claimedAttempt.flow_run_id, null);
+
+      const staleRun = { requisition_id: nextId, claim_token: nextToken, flow_run_id: running.flow_run_id };
+      const filesBefore = files.size;
+      for (const rejected of [
+        await registerRun(staleRun),
+        await submitResult({ ...staleRun, run_status: 'failed', error: 'Failure from the previous attempt' }),
+        await submitResult({ ...completion, ...staleRun, run_status: 'success' }),
+      ]) {
+        assert.equal(rejected.isError, true);
+        assert.equal(JSON.parse(rejected.content[0].text).error, 'RUN_ID_CONFLICT');
+      }
+      assert.deepEqual(await read(next), claimedAttempt);
+      assert.equal(files.size, filesBefore);
+
+      const freshRun = { ...staleRun, flow_run_id: 'Quick:new-attempt-run' };
+      const freshRegistration = await registerRun(freshRun);
+      assert.equal(freshRegistration.structuredContent?.flow_run_id, freshRun.flow_run_id);
+      assert.equal((await read(next)).run_state, 'RUNNING');
+      assert.equal((await complete({ ...completion, ...freshRun })).status, 200);
+      const finished = await read(next);
+      assert.equal(finished.status, 'AWAITING_HUMAN_REVIEW');
+      assert.equal(finished.flow_run_id, freshRun.flow_run_id);
+      assert.equal((await read(requisition_id)).flow_run_id, running.flow_run_id);
+    });
+
+    await quick.test('only one claim can register a new Quick run ID concurrently', async () => {
+      await queueRequisition('concurrent-run-first');
+      await queueRequisition('concurrent-run-second');
+      const { pending: contenders, count } = (await getPending({ limit: 2 })).structuredContent;
+      assert.equal(count, 2);
+      const registrations = await Promise.all(contenders.map(({ requisition_id, claim_token }) => registerRun({
+        requisition_id, claim_token, flow_run_id: 'Quick:one-run-for-one-claim',
+      })));
+      const accepted = registrations.filter(({ isError }) => !isError);
+      const rejected = registrations.filter(({ isError }) => isError);
+      assert.equal(accepted.length, 1);
+      assert.equal(rejected.length, 1);
+      assert.equal(JSON.parse(rejected[0].content[0].text).error, 'RUN_ID_CONFLICT');
     });
   });
 });

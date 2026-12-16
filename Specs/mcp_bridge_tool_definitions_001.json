@@ -6,7 +6,7 @@
   "tools": [
     {
       "name": "get_pending_negotiations",
-      "description": "Claim queued requisitions that have both mandates recorded. Set the returned requisition_id and claim_token aside for write-back. Pass the remaining fields as inputs to run_flow_tool for the published negotiation flow.",
+      "description": "Claim queued requisitions that have both mandates recorded. Start a fresh execution with run_flow_tool for each claim, including each new attempt. Set the returned requisition_id and claim_token aside for write-back. Pass the remaining fields as inputs to the published negotiation flow.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -63,7 +63,7 @@
     },
     {
       "name": "register_flow_run",
-      "description": "Record which Quick flow run is handling a claimed requisition. Call this right after starting the flow, with the requisition ID, the claim token and the flow run ID. Calling it again with the same run ID is safe.",
+      "description": "Call this right after starting the flow for the current claim. Send the flow run ID returned by that start along with the requisition ID and claim token. Each run ID belongs to one claim. Repeating the same registration is safe.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -92,7 +92,7 @@
     },
     {
       "name": "submit_negotiation_result",
-      "description": "Record a finished Quick flow run against its claim. Include the flow_run_id of the Quick run that produced the result. On success, read the Buyer Brief, Supplier Brief, and Draft Agreement from the Quick run workspace and send each file as base64 in documents, together with outcome and rounds_used. On failure, send the claim and the flow error.",
+      "description": "Report the result using the requisition ID, claim token, and flow_run_id for the same Quick execution. On success, read the Buyer Brief, Supplier Brief, and Draft Agreement from that run workspace and send each file as base64 in documents, together with outcome and rounds_used. On failure, send the claim and the flow error.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -110,7 +110,7 @@
             "minLength": 1,
             "maxLength": 256,
             "nullable": true,
-            "description": "The opaque ID of the Quick flow run. If registered, it must match the claim's registered run ID."
+            "description": "The opaque ID returned by Quick when the flow started for this claim. Each run ID belongs to one claim."
           },
           "run_status": {
             "type": "string",

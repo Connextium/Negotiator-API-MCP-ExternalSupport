@@ -112,7 +112,7 @@
                     "minLength": 1,
                     "maxLength": 256,
                     "nullable": true,
-                    "description": "Optional Quick flow run ID. If registered, it must match the claim's registered run ID."
+                    "description": "Optional run ID returned by Quick when the flow started for this claim. Each run ID belongs to one claim."
                   },
                   "outcome": {
                     "type": "string",
@@ -190,7 +190,7 @@
             "description": "Requisition not found."
           },
           "409": {
-            "description": "The claim is stale or the requisition already has a different result."
+            "description": "The claim is stale, the result conflicts with a recorded result, or the run ID conflicts with an existing binding."
           },
           "413": {
             "description": "Request body or document exceeds its size limit."

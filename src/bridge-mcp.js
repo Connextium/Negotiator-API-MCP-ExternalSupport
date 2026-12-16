@@ -77,7 +77,7 @@ function createBridgeMcpServer({ database, documents, scheduleWebhooks }) {
   const server = new McpServer({ name: 'negotiation-bridge-internal', version: '1.0.0' });
 
   server.registerTool('get_pending_negotiations', {
-    description: 'Claim queued negotiations for the published Quick flow. Save the requisition ID and claim token for write-back. Pass the remaining fields as the flow inputs.',
+    description: 'Claim queued negotiations for the published Quick flow. Start a fresh Quick execution for each claim, including a new attempt from an earlier negotiation. Save the requisition ID and claim token for write-back. Pass the remaining fields as the flow inputs.',
     inputSchema: z.object({ limit: z.number().int().min(1).max(50).default(10) }),
     outputSchema: z.object({ pending: z.array(pendingItem), count: z.number().int().min(0) }),
   }, ({ limit }) => runTool('get_pending_negotiations', async () => {
@@ -88,7 +88,7 @@ function createBridgeMcpServer({ database, documents, scheduleWebhooks }) {
   }));
 
   server.registerTool('register_flow_run', {
-    description: 'Record which Quick flow run is handling a claimed requisition. Call this right after starting the flow, with the requisition ID, the claim token and the flow run ID. Calling it again with the same run ID is safe.',
+    description: 'Call this right after starting the flow for the current claim. Send the flow run ID returned by that start along with the requisition ID and claim token. Each run ID belongs to one claim. Repeating the same registration is safe.',
     inputSchema: registrationInput,
     outputSchema: z.object({
       requisition_id: requisitionId,
@@ -99,7 +99,7 @@ function createBridgeMcpServer({ database, documents, scheduleWebhooks }) {
   }, (body) => runTool('register_flow_run', () => registerFlowRun(database, body)));
 
   server.registerTool('submit_negotiation_result', {
-    description: 'Record a finished Quick flow run against its claim. Include the flow_run_id of the Quick run that produced the result. On success, read the Buyer Brief, Supplier Brief, and Draft Agreement from the Quick run workspace and send each file as base64 in documents, together with outcome and rounds_used. On failure, send the claim and the flow error.',
+    description: 'Report the result using the requisition ID, claim token, and flow_run_id for the same Quick execution. On success, read the Buyer Brief, Supplier Brief, and Draft Agreement from that run workspace and send each file as base64 in documents, together with outcome and rounds_used. On failure, send the claim and the flow error.',
     inputSchema: resultInput,
     outputSchema: z.object({ acknowledged: z.literal(true), requisition_status: z.string() }),
   }, (body) => runTool('submit_negotiation_result', async () => {
