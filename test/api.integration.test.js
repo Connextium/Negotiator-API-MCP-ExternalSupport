@@ -71,7 +71,7 @@ test('OAuth, REST, MCP, bridge completion, private documents, and human decision
       and not has_function_privilege('authenticated', oid, 'execute')
     ) as private from pg_proc where proname like 'negotiator_%'
   `);
-  assert.deepEqual(grants, { functions: 15, private: true });
+  assert.deepEqual(grants, { functions: 18, private: true });
 
   async function call(path, { method, token, body, key } = {}) {
     const headers = {};
@@ -564,6 +564,96 @@ test('OAuth, REST, MCP, bridge completion, private documents, and human decision
       assert.ok(entries.some((entry) => entry.requisition_id === resultClaim.requisition_id && entry.flow_run_id === success.flow_run_id));
       const logText = JSON.stringify(entries);
       for (const { claim_token } of [...claims, reclaimed]) assert.ok(!logText.includes(claim_token));
+    });
+
+    await quick.test('closure preserves late results and either party can start one new attempt with the saved inputs', async () => {
+      const close = (id, token) => call(`/v1/requisitions/${id}/close`, { method: 'POST', token });
+      const restart = (id, token) => call(`/v1/requisitions/${id}/restart`, { method: 'POST', token });
+      const read = async (id, token = buyerToken) => (await call(`/v1/requisitions/${id}`, { token })).json();
+      const closedRecord = async (response, priorStatus) => {
+        assert.equal(response.status, 200);
+        const record = await response.json();
+        assert.equal(record.status, 'CLOSED');
+        assert.equal(record.closed_from_status, priorStatus);
+        for (const field of Object.keys(record)) assert.doesNotMatch(field, /claim_token|mandate/);
+        return record;
+      };
+      const created = await call('/v1/requisitions', { method: 'POST', token: buyerToken, body: input });
+      assert.equal(created.status, 201);
+      const { requisition_id: waiting } = await created.json();
+      assert.equal((await close(waiting)).status, 401);
+      assert.equal((await close(waiting, outsiderToken)).status, 404);
+      assert.equal((await restart(waiting, buyerToken)).status, 409);
+      await closedRecord(await close(waiting, supplierToken), 'AWAITING_SUPPLIER_QUOTE');
+      const lateQuote = await call(`/v1/requisitions/${waiting}/quote`, {
+        method: 'POST', token: supplierToken, body: quote,
+      });
+      assert.equal(lateQuote.status, 409);
+      const awaitingRestart = await restart(waiting, buyerToken);
+      assert.equal(awaitingRestart.status, 200);
+      const { new_requisition_id: awaitingQuote } = await awaitingRestart.json();
+      assert.equal((await read(awaitingQuote, supplierToken)).status, 'AWAITING_SUPPLIER_QUOTE');
+
+      const queued = await queueRequisition('close-queued');
+      await closedRecord(await close(queued, buyerToken), 'QUEUED_FOR_NEGOTIATION');
+      assert.deepEqual((await getPending({})).structuredContent, { pending: [], count: 0 });
+      assert.equal((await close(childClaim.requisition_id, buyerToken)).status, 409);
+
+      const requisition_id = await queueRequisition('close-running');
+      const { pending: [active] } = (await getPending({})).structuredContent;
+      assert.equal(active.requisition_id, requisition_id);
+      const closed = await closedRecord(await close(requisition_id, supplierToken), 'NEGOTIATING');
+      assert.equal(closed.run_state, 'CLAIMED');
+      assert.deepEqual(await closedRecord(await close(requisition_id, buyerToken), 'NEGOTIATING'), closed);
+
+      const running = { requisition_id, claim_token: active.claim_token, flow_run_id: 'Quick:closed-run' };
+      assert.equal((await registerRun(running)).structuredContent.flow_run_id, running.flow_run_id);
+      assert.equal((await read(requisition_id)).run_state, 'RUNNING');
+      const failure = await submitResult({ ...running, run_status: 'failed', error: 'Initial flow report after closure' });
+      assert.equal(failure.structuredContent.acknowledged, true);
+      assert.equal((await read(requisition_id)).run_state, 'FAILED');
+
+      assert.equal((await restart(requisition_id, outsiderToken)).status, 404);
+      const responses = await Promise.all([restart(requisition_id, buyerToken), restart(requisition_id, supplierToken)]);
+      for (const response of responses) assert.equal(response.status, 200);
+      const [started, repeated] = await Promise.all(responses.map((response) => response.json()));
+      const next = started.new_requisition_id;
+      assert.deepEqual(started, repeated);
+      assert.notEqual(next, requisition_id);
+      assert.equal((await read(requisition_id)).successor_requisition_id, next);
+      assert.equal((await read(next)).status, 'QUEUED_FOR_NEGOTIATION');
+
+      const late = { ...completion, ...running, final_terms: 'Recovered outcome for the original session' };
+      assert.equal((await complete(late)).status, 200);
+      assert.equal((await complete(late)).status, 200);
+      for (const [org, token] of [[buyer, buyerToken], [supplier, supplierToken]]) {
+        const response = await call(`/v1/requisitions?party_org_id=${org}&status=CLOSED`, { token });
+        assert.equal(response.status, 200);
+        const { requisitions } = await response.json();
+        assert.deepEqual(new Set(requisitions.map((row) => row.requisition_id)), new Set([waiting, queued, requisition_id]));
+        assert.ok(requisitions.every((row) => row.status === 'CLOSED'));
+        const original = await read(requisition_id, token);
+        assert.equal(original.status, 'CLOSED');
+        assert.equal(original.run_state, 'SUCCEEDED');
+        assert.equal(original.flow_run_id, running.flow_run_id);
+        assert.equal(original.final_terms, late.final_terms);
+        assert.ok(original.draft_agreement_url);
+        const followUp = await read(next, token);
+        assert.equal(followUp.status, 'QUEUED_FOR_NEGOTIATION');
+        assert.equal(followUp.renegotiated_from_id, requisition_id);
+        assert.equal(followUp.final_terms, null);
+      }
+      const decision = await call(`/v1/requisitions/${requisition_id}/decision`, {
+        method: 'POST', token: buyerToken, body: { decision: 'approve' }, key: randomUUID(),
+      });
+      assert.equal(decision.status, 409);
+      const { pending: [nextClaim], count } = (await getPending({})).structuredContent;
+      assert.equal(count, 1);
+      assert.equal(nextClaim.requisition_id, next);
+      assert.notEqual(nextClaim.claim_token, active.claim_token);
+      const { requisition_id: previousId, claim_token: previousClaim, ...previousInputs } = active;
+      const { requisition_id: nextId, claim_token: nextToken, ...nextInputs } = nextClaim;
+      assert.deepEqual(nextInputs, previousInputs);
     });
   });
 });

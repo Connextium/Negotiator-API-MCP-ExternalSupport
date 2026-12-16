@@ -167,7 +167,7 @@
           },
           "requisition_status": {
             "type": "string",
-            "description": "The requisition's current status. A first successful write advances it to AWAITING_HUMAN_REVIEW. A failed run stays NEGOTIATING for operator reconciliation."
+            "description": "The requisition's processing status. The first successful write reports AWAITING_HUMAN_REVIEW. A failed run stays NEGOTIATING for operator reconciliation. Companion can display CLOSED while the result is recorded on that requisition."
           }
         },
         "required": ["acknowledged", "requisition_status"]

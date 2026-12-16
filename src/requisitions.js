@@ -32,11 +32,16 @@ function documentUrl(row, scope, kind, publicBaseUrl) {
 }
 
 function result(row, party, publicBaseUrl) {
-  const { buyer_brief_path, supplier_brief_path, draft_agreement_path, buyer_opening_ask, ...publicFields } = row;
+  const {
+    buyer_brief_path, supplier_brief_path, draft_agreement_path, buyer_opening_ask,
+    closed_from_status, successor_requisition_id, ...publicFields
+  } = row;
   return {
     ...publicFields,
     updated_at: new Date(row.updated_at).toISOString(),
     ...(buyer_opening_ask === null ? {} : { buyer_opening_ask }),
+    ...(closed_from_status ? { closed_from_status } : {}),
+    ...(successor_requisition_id ? { successor_requisition_id } : {}),
     buyer_brief_url: documentUrl(row, party.scope, 'buyer-brief', publicBaseUrl),
     supplier_brief_url: documentUrl(row, party.scope, 'supplier-brief', publicBaseUrl),
     draft_agreement_url: documentUrl(row, party.scope, 'draft-agreement', publicBaseUrl),
@@ -94,7 +99,26 @@ export function createRequisitionOperations({ database, publicBaseUrl }) {
     });
   }
 
-  return { submitRequisition, getRequisition, submitSupplierQuote, submitDecision };
+  async function closeRequisition({ party, requisitionId }) {
+    const id = schemas.parse(schemas.requisitionId, requisitionId);
+    const row = await database.rpc('negotiator_close_requisition', {
+      p_requisition_id: id,
+      p_org_id: party.org_id,
+      p_scope: party.scope,
+    });
+    return result(row, party, publicBaseUrl);
+  }
+
+  async function restartRequisition({ party, requisitionId }) {
+    const id = schemas.parse(schemas.requisitionId, requisitionId);
+    return database.rpc('negotiator_restart_requisition', {
+      p_requisition_id: id,
+      p_org_id: party.org_id,
+      p_scope: party.scope,
+    });
+  }
+
+  return { submitRequisition, getRequisition, submitSupplierQuote, submitDecision, closeRequisition, restartRequisition };
 }
 
 export function createRequisitionRouter({ database, documents, operations }) {
@@ -124,6 +148,14 @@ export function createRequisitionRouter({ database, documents, operations }) {
 
   router.post('/requisitions/:id/quote', async (req, res) => {
     res.json(await operations.submitSupplierQuote({ party: req.party, requisitionId: req.params.id, body: req.body }));
+  });
+
+  router.post('/requisitions/:id/close', async (req, res) => {
+    res.json(await operations.closeRequisition({ party: req.party, requisitionId: req.params.id }));
+  });
+
+  router.post('/requisitions/:id/restart', async (req, res) => {
+    res.json(await operations.restartRequisition({ party: req.party, requisitionId: req.params.id }));
   });
 
   router.post('/requisitions/:id/decision', async (req, res) => {

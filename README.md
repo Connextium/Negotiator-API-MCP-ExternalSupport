@@ -58,6 +58,7 @@ Send the returned token as `Authorization: Bearer <token>` on `/v1/requisitions`
 - `POST /v1/requisitions` acknowledges creation as `SUBMITTED`. The requisition is ready for a quote as soon as creation succeeds and reads as `AWAITING_SUPPLIER_QUOTE`.
 - `GET /v1/requisitions?party_org_id=<org>` lists the caller’s requisitions and accepts an optional `status` filter. `GET /v1/requisitions/<id>` and the partner MCP tool `get_negotiation_result` return the current status and available result. These reads include `flow_run_id`, `flow_run_registered_at`, and `run_state` for the current claim. A supplied `buyer_opening_ask` is visible to both parties. Private mandates are available only to the authenticated Quick bridge.
 - `POST /v1/requisitions/<id>/quote` queues one attempt. `POST /v1/requisitions/<id>/decision` requires a UUID `Idempotency-Key`. A replay of the same decision returns the original response. Reusing a key with a different decision returns a conflict.
+- `POST /v1/requisitions/<id>/close` lets either party close an unfinished negotiation in Companion. The response reports `CLOSED` and `closed_from_status`, and any existing run can still record its result on that requisition. `POST /v1/requisitions/<id>/restart` starts one new requisition using the saved mandates and opening quote. If the supplier has yet to quote, the new requisition will await a quote. A repeated restart returns the same new requisition ID. Apply the [close negotiation migration](supabase/migrations/20261215000200_close_negotiation.sql) before deploying the endpoints.
 - Document links use the same partner bearer token. Each party can download its own brief and the shared agreement.
 - The stateless Streamable HTTP endpoint at `/mcp` exposes `submit_requisition`, `submit_supplier_quote`, `get_negotiation_result`, and `submit_decision`. Configure the MCP client with the bearer token and renew it through `/oauth2/token`.
 
@@ -112,6 +113,8 @@ The [OpenAPI bridge connector definition](integration/quick-bridge.openapi.json)
 ```
 
 A claimed requisition stays `NEGOTIATING` if the runner loses the claim or cannot confirm the flow outcome. Check Quick run history before recovery. If a run completed, post its output using the existing claim. If Quick confirms the flow never started, an operator can return that specific requisition to `QUEUED_FOR_NEGOTIATION` and clear its claim token and timestamp. This preserves one flow execution per attempt.
+
+Companion closure removes unclaimed work from the queue. A claimed run can still register its run ID and write its result and documents to the original requisition, which continues to display `CLOSED`.
 
 ## Webhooks
 

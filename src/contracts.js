@@ -21,6 +21,7 @@ export const status = z.enum([
   'AGREED',
   'WALKED_AWAY',
   'RENEGOTIATING',
+  'CLOSED',
 ]);
 
 export const createRequisition = z.object({

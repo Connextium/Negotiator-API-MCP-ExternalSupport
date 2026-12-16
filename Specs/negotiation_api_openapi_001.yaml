@@ -188,9 +188,9 @@ paths:
       operationId: getRequisition
       description: >
         Reads the current requisition and the Quick run recorded for its claim.
-        Once status is AWAITING_HUMAN_REVIEW or later, the response includes outcome,
-        final_terms, and links to the generated Buyer Brief, Supplier Brief,
-        and Draft Supply Agreement documents.
+        After the run reports an outcome, the response includes the outcome,
+        final terms, and links to the available generated briefs and agreement.
+        Results from a run reported after closure appear on the original requisition.
       parameters:
         - $ref: '#/components/parameters/RequisitionId'
       responses:
@@ -237,6 +237,65 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           description: Requisition is not awaiting a supplier quote (e.g. already negotiated)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /requisitions/{requisition_id}/close:
+    post:
+      tags: [Requisitions]
+      summary: Close an unfinished negotiation
+      operationId: closeRequisition
+      description: >
+        Either party can close a requisition awaiting a quote, queued, or
+        negotiating. A claimed run can still register its run ID and write its
+        result to the original requisition.
+      parameters:
+        - $ref: '#/components/parameters/RequisitionId'
+      responses:
+        '200':
+          description: Closed requisition, including on a repeated close
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Requisition'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The negotiation has a recorded outcome or decision
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /requisitions/{requisition_id}/restart:
+    post:
+      tags: [Requisitions]
+      summary: Start a new attempt from a closed negotiation
+      operationId: restartRequisition
+      description: >
+        Either party can create a new attempt with the original participants,
+        mandates and opening quote. If the supplier has yet to quote, the new
+        attempt awaits a quote. Repeated requests return the existing attempt.
+      parameters:
+        - $ref: '#/components/parameters/RequisitionId'
+      responses:
+        '200':
+          description: The closed requisition and its new attempt
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [requisition_id, status, new_requisition_id]
+                properties:
+                  requisition_id: {type: string}
+                  status: {type: string, enum: [CLOSED]}
+                  new_requisition_id: {type: string}
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The negotiation must be closed before starting a new attempt
           content:
             application/json:
               schema:
@@ -337,6 +396,7 @@ components:
         - AGREED
         - WALKED_AWAY
         - RENEGOTIATING
+        - CLOSED
 
     QuickRunState:
       type: string
@@ -435,11 +495,18 @@ components:
         flow_run_id: {type: string, minLength: 1, maxLength: 256, nullable: true}
         flow_run_registered_at: {type: string, format: date-time, nullable: true}
         run_state: {$ref: '#/components/schemas/QuickRunState'}
+        closed_from_status:
+          type: string
+          enum: [SUBMITTED, AWAITING_SUPPLIER_QUOTE, QUEUED_FOR_NEGOTIATION, NEGOTIATING]
+          description: The status immediately before the requisition was closed.
+        successor_requisition_id:
+          type: string
+          description: The new attempt started from this closed requisition.
         outcome:
           type: string
           nullable: true
           enum: [PRELIMINARY_AGREEMENT, ESCALATION_REQUIRED, null]
-          description: Populated once status reaches AWAITING_HUMAN_REVIEW.
+          description: Populated when the run reports an outcome, including on a closed requisition.
         final_terms: {type: string, nullable: true}
         escalation_reason: {type: string, nullable: true}
         rounds_used: {type: integer, nullable: true}
@@ -449,7 +516,7 @@ components:
         renegotiated_from_id:
           type: string
           nullable: true
-          description: Set when this requisition was created by a renegotiate decision on an earlier one.
+          description: The earlier requisition from which this attempt was started.
         updated_at: {type: string, format: date-time}
 
     DecisionRequest:
